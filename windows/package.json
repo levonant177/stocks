@@ -1,0 +1,49 @@
+{
+  "name": "bitrix24-tasks-desktop",
+  "productName": "Bitrix24 Tasks",
+  "version": "1.0.0",
+  "description": "Нативное Windows-приложение для Битрикс24 Cloud без прав администратора",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite",
+    "build:ui": "vite build",
+    "build:win": "npm run build:ui && electron-builder --win portable nsis --publish never"
+  },
+  "dependencies": {
+    "lucide-react": "^0.469.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^33.3.1",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.6"
+  },
+  "build": {
+    "appId": "com.example.bitrix24tasks.desktop",
+    "productName": "Bitrix24Tasks",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        { "target": "portable", "arch": ["x64"] },
+        { "target": "nsis", "arch": ["x64"] }
+      ],
+      "artifactName": "${productName}-${version}-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}
