@@ -1,0 +1,55 @@
+name: Build Windows App
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'windows/**'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build Windows installer & portable exe
+        run: npm run build:win
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bitrix24Tasks-Windows
+          path: |
+            windows/release/*.exe
+
+      - name: Publish to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: win-v1.0.0
+          name: Битрикс24 Desktop v1.0.0 (Windows)
+          body: |
+            - Нативное приложение для Windows (Portable .exe и установщик NSIS).
+            - Вход без прав администратора через браузерную сессию Битрикс24.
+            - Все 6 тем оформления и 3 архитектуры компоновки.
+            - Задачи, Проекты, Сборщик / Координатор (1С + автозавершение «Сборка…»), CRM (включая воронки и Дела), Уведомления.
+          files: |
+            windows/release/*.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
