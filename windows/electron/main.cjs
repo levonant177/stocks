@@ -109,6 +109,121 @@ ipcMain.handle('b24:notify', (_e, { title, body }) => {
   return true;
 });
 
+function parseVersionParts(v) {
+  return String(v || '')
+    .replace(/^win-v/i, '')
+    .replace(/^v/i, '')
+    .trim()
+    .split('.')
+    .map(n => parseInt(n, 10) || 0);
+}
+
+function compareVersions(a, b) {
+  const pa = parseVersionParts(a);
+  const pb = parseVersionParts(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da > db ? 1 : -1;
+  }
+  return 0;
+}
+
+ipcMain.handle('b24:getVersion', () => app.getVersion());
+
+ipcMain.handle('b24:checkUpdate', async () => {
+  const currentVersion = app.getVersion();
+  try {
+    const res = await fetch('https://api.github.com/repos/levonant177/stocks/releases?per_page=30', {
+      headers: {
+        'Accept': 'application/vnd.github+json',
+        'User-Agent': `Bitrix24Tasks-Desktop/${currentVersion}`
+      }
+    });
+    if (!res.ok) {
+      return { currentVersion, hasUpdate: false, error: `GitHub API HTTP ${res.status}` };
+    }
+    const list = await res.json();
+    if (!Array.isArray(list)) {
+      return { currentVersion, hasUpdate: false, error: 'Некорректный ответ GitHub' };
+    }
+    const winReleases = list
+      .filter(r => !r.draft && !r.prerelease && typeof r.tag_name === 'string' && r.tag_name.toLowerCase().startsWith('win-v'))
+      .sort((a, b) => compareVersions(b.tag_name, a.tag_name));
+
+    const latest = winReleases[0];
+    if (!latest) {
+      return { currentVersion, hasUpdate: false };
+    }
+    const latestVersion = latest.tag_name.replace(/^win-v/i, '').trim();
+    const hasUpdate = compareVersions(latestVersion, currentVersion) > 0;
+    const assets = Array.isArray(latest.assets) ? latest.assets : [];
+    const exeAsset = assets.find(a => String(a.name || '').toLowerCase().endsWith('.exe')) || null;
+
+    return {
+      currentVersion,
+      hasUpdate,
+      latestVersion,
+      tagName: latest.tag_name,
+      name: latest.name || latest.tag_name,
+      body: String(latest.body || '').trim(),
+      htmlUrl: latest.html_url || 'https://github.com/levonant177/stocks/releases',
+      downloadUrl: exeAsset?.browser_download_url || null,
+      assetName: exeAsset?.name || `Bitrix24Tasks-${latestVersion}-x64.exe`,
+      assetSize: Number(exeAsset?.size || 0)
+    };
+  } catch (err) {
+    return { currentVersion, hasUpdate: false, error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('b24:downloadUpdate', async (_e, { url, fileName }) => {
+  if (!url || !String(url).startsWith('https://')) {
+    return { error: 'Некорректная ссылка для скачивания' };
+  }
+  try {
+    const safeName = String(fileName || 'Bitrix24Tasks-Update.exe').replace(/[\\/:*?"<>|]+/g, '_');
+    const dest = path.join(app.getPath('downloads'), safeName);
+    const res = await fetch(url, {
+      headers: { 'User-Agent': `Bitrix24Tasks-Desktop/${app.getVersion()}` }
+    });
+    if (!res.ok || !res.body) {
+      return { error: `Ошибка скачивания (HTTP ${res.status})` };
+    }
+    const total = Number(res.headers.get('content-length') || 0);
+    let received = 0;
+    const fileStream = fs.createWriteStream(dest);
+    const reader = res.body.getReader();
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      received += value.byteLength;
+      await new Promise((resolve, reject) => {
+        fileStream.write(Buffer.from(value), (err) => (err ? reject(err) : resolve()));
+      });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        const percent = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0;
+        mainWindow.webContents.send('b24:updateProgress', { received, total, percent });
+      }
+    }
+
+    await new Promise((resolve, reject) => {
+      fileStream.end((err) => (err ? reject(err) : resolve()));
+    });
+
+    const openErr = await shell.openPath(dest);
+    if (openErr) {
+      shell.showItemInFolder(dest);
+      return { ok: true, path: dest, opened: false, message: `Файл сохранён в Загрузки: ${safeName}` };
+    }
+    return { ok: true, path: dest, opened: true };
+  } catch (err) {
+    return { error: String(err?.message || err) };
+  }
+});
+
 ipcMain.handle('b24:uploadDiskFile', async (_e, { uploadUrl, fieldName = 'file', fileName, base64Data, mimeType = 'image/jpeg' }) => {
   const sess = loadSession();
   if (!sess) return { error: 'SESSION_EXPIRED', message: 'Не выполнен вход в Битрикс24' };
