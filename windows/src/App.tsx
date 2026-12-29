@@ -103,6 +103,29 @@ function stripShipPrefix(raw: string): string {
   return String(raw || '').replace(/\bотгрузить\b/gi, '').replace(/^\s*[-—:·|]+\s*/, '').trim();
 }
 
+function encodeDiskUrlPath(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  const schemeIdx = trimmed.indexOf('://');
+  if (schemeIdx < 0) return trimmed.replace(/ /g, '%20');
+  const afterScheme = trimmed.slice(schemeIdx + 3);
+  const pathStart = afterScheme.indexOf('/');
+  if (pathStart < 0) return trimmed;
+  const origin = trimmed.slice(0, schemeIdx + 3 + pathStart);
+  const rest = afterScheme.slice(pathStart);
+  const qIdx = rest.indexOf('?');
+  const hIdx = rest.indexOf('#');
+  const splitIdx = [qIdx, hIdx].filter(i => i >= 0).reduce((m, v) => Math.min(m, v), rest.length);
+  const pathPart = rest.slice(0, splitIdx);
+  const suffix = rest.slice(splitIdx);
+  const encodedPath = pathPart.split('/').map(seg => {
+    if (!seg) return '';
+    let decoded = seg;
+    try { decoded = decodeURIComponent(seg); } catch {}
+    return encodeURIComponent(decoded).replace(/%28/g, '(').replace(/%29/g, ')');
+  }).join('/');
+  return origin + encodedPath + suffix;
+}
+
 async function fileToBase64(file: File): Promise<string> {
   const buf = await file.arrayBuffer();
   const bytes = new Uint8Array(buf);
@@ -939,6 +962,9 @@ export default function App() {
       } catch {}
       if (folderUrl.startsWith('/') && session?.portalDomain) {
         folderUrl = `https://${session.portalDomain}${folderUrl}`;
+      }
+      if (folderUrl) {
+        folderUrl = encodeDiskUrlPath(folderUrl);
       }
       let externalUrl = '';
       try {
