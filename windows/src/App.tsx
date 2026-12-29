@@ -99,6 +99,40 @@ function sanitizeDiskName(raw: string, fallback: string): string {
   return (c || fallback).slice(0, 100);
 }
 
+function stripShipPrefix(raw: string): string {
+  return String(raw || '').replace(/\bотгрузить\b/gi, '').replace(/^\s*[-—:·|]+\s*/, '').trim();
+}
+
+async function fileToBase64(file: File): Promise<string> {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+interface ShipPlaceDraft {
+  id: string;
+  name: string;
+  general: File[];
+  optional: File[];
+}
+
+interface UploadedShipInfo {
+  folderId: string;
+  folderName: string;
+  folderUrl: string;
+  externalUrl?: string;
+  dealId: string;
+  dealTitle: string;
+  places: { name: string; generalCount: number; optionalCount: number }[];
+  totalPhotos: number;
+  uploadedAt: string;
+}
+
 interface TaskGroup {
   key: string;
   parentTask: any | null;
@@ -177,6 +211,8 @@ export default function App() {
   const [taskCrmFiles, setTaskCrmFiles] = useState<{ id: string; name: string; url: string }[]>([]);
   const [taskCrmTimeline, setTaskCrmTimeline] = useState<any[]>([]);
   const [taskCrmLabel, setTaskCrmLabel] = useState('');
+  const [taskCrmDealId, setTaskCrmDealId] = useState('');
+  const [taskCrmDealTitle, setTaskCrmDealTitle] = useState('');
   const [commentDraft, setCommentDraft] = useState('');
   const [checklistDraft, setChecklistDraft] = useState('');
   const [serialDraft, setSerialDraft] = useState('');
@@ -197,6 +233,20 @@ export default function App() {
   const [storeMode, setStoreMode] = useState<'receive' | 'ship'>('receive');
   const [storeSearch, setStoreSearch] = useState('');
   const [storeShowAll, setStoreShowAll] = useState(false);
+  const [showShipPhotoModal, setShowShipPhotoModal] = useState(false);
+  const [shipFolderName, setShipFolderName] = useState('');
+  const [shipPlaces, setShipPlaces] = useState<ShipPlaceDraft[]>([
+    { id: 'place_1', name: 'Место 1', general: [], optional: [] }
+  ]);
+  const [shipUploading, setShipUploading] = useState(false);
+  const [shipUploadStatus, setShipUploadStatus] = useState('');
+  const [shipUploadsByTask, setShipUploadsByTask] = useState<Record<string, UploadedShipInfo>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem('b24_ship_uploads') || '{}') || {};
+    } catch {
+      return {};
+    }
+  });
 
   // QC / Disk
   const [qcRoot, setQcRoot] = useState<any>(null);
@@ -446,6 +496,8 @@ export default function App() {
     setTaskCrmFiles([]);
     setTaskCrmTimeline([]);
     setTaskCrmLabel('');
+    setTaskCrmDealId('');
+    setTaskCrmDealTitle('');
     setSerialDraft('');
     setKitNomenclature('');
     const parentTask = task.parentId && task.parentId !== '0'
@@ -469,7 +521,16 @@ export default function App() {
     if (dealBind) {
       entityType = 'deal';
       entityId = dealBind.slice(2);
+      setTaskCrmDealId(entityId);
       setTaskCrmLabel(`Сделка #${entityId}`);
+      try {
+        const dGet = await window.b24.rest('crm.deal.get', { id: entityId }, 'GET');
+        const dt = String(dGet?.result?.TITLE || '').trim();
+        if (dt) {
+          setTaskCrmDealTitle(dt);
+          setTaskCrmLabel(`Сделка: ${dt}`);
+        }
+      } catch {}
     } else if (modeHint) {
       const stripRe = modeHint === 'receive' ? /\bполучение\b/gi : /\bотгрузить\b/gi;
       const query = String(task.title || '').replace(stripRe, '').replace(/^\s*[-—:·|]+\s*/, '').trim();
@@ -479,6 +540,8 @@ export default function App() {
         if (found) {
           entityType = 'deal';
           entityId = String(found.ID);
+          setTaskCrmDealId(entityId);
+          setTaskCrmDealTitle(String(found.TITLE || '').trim());
           setTaskCrmLabel(`Сделка: ${found.TITLE}`);
         }
       }
@@ -770,8 +833,7 @@ export default function App() {
 
   // ---- QC / DISK ----
 
-  const ensureQcRoot = async () => {
-    if (qcRoot) return qcRoot;
+  const ensureNamedRootFolder = async (folderName: string) => {
     const sRes = await window.b24.rest('disk.storage.getlist', {});
     const storages = Array.isArray(sRes?.result) ? sRes.result : [];
     const chosen = storages.find((s: any) => s.ENTITY_TYPE === 'common')
@@ -779,11 +841,176 @@ export default function App() {
       || storages[0];
     if (!chosen) return null;
     const cRes = await window.b24.rest('disk.storage.getchildren', { id: chosen.ID });
-    const existing = (Array.isArray(cRes?.result) ? cRes.result : []).find((f: any) => f.TYPE === 'folder' && String(f.NAME).toLowerCase() === 'отк');
-    if (existing) { setQcRoot(existing); return existing; }
-    const addRes = await window.b24.rest('disk.storage.addfolder', { id: chosen.ID, 'data[NAME]': 'ОТК' });
-    if (addRes?.result) { setQcRoot(addRes.result); return addRes.result; }
-    return null;
+    const existing = (Array.isArray(cRes?.result) ? cRes.result : []).find(
+      (f: any) => f.TYPE === 'folder' && String(f.NAME).toLowerCase() === folderName.toLowerCase()
+    );
+    if (existing) return existing;
+    const addRes = await window.b24.rest('disk.storage.addfolder', { id: chosen.ID, 'data[NAME]': folderName });
+    return addRes?.result || null;
+  };
+
+  const ensureQcRoot = async () => {
+    if (qcRoot) return qcRoot;
+    const root = await ensureNamedRootFolder('ОТК');
+    if (root) setQcRoot(root);
+    return root;
+  };
+
+  const openShipPhotoModal = () => {
+    if (!selectedTask) return;
+    const defaultName = taskCrmDealTitle || stripShipPrefix(String(selectedTask.title || '')) || `Сделка_${selectedTask.id}`;
+    setShipFolderName(defaultName);
+    setShipPlaces([{ id: `place_${Date.now()}`, name: 'Место 1', general: [], optional: [] }]);
+    setShipUploadStatus('');
+    setShowShipPhotoModal(true);
+  };
+
+  const addShipPlace = () => {
+    setShipPlaces(prev => [
+      ...prev,
+      { id: `place_${Date.now()}_${prev.length + 1}`, name: `Место ${prev.length + 1}`, general: [], optional: [] }
+    ]);
+  };
+
+  const uploadShipPhotos = async () => {
+    if (!selectedTask) return;
+    const validPlaces = shipPlaces.filter(p => p.name.trim());
+    if (!validPlaces.length || validPlaces.some(p => p.general.length === 0)) {
+      showToast('Для каждого места нужно добавить хотя бы 1 фото «Общий вид места»');
+      return;
+    }
+    setShipUploading(true);
+    try {
+      setShipUploadStatus('Создание папок на Битрикс24 Диске…');
+      const root = await ensureNamedRootFolder('Отгрузки');
+      if (!root) throw new Error('Не найден Битрикс24 Диск');
+      const dealFolderTitle = sanitizeDiskName(
+        shipFolderName || taskCrmDealTitle || stripShipPrefix(String(selectedTask.title || '')),
+        `Отгрузка_${selectedTask.id}`
+      );
+      const dealFolder = await ensureSubfolder(root.ID, dealFolderTitle);
+      if (!dealFolder?.ID) throw new Error('Не удалось создать папку сделки на Диске');
+
+      const totalFiles = validPlaces.reduce((acc, p) => acc + p.general.length + p.optional.length, 0);
+      let uploaded = 0;
+      const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+      const placesSummary: { name: string; generalCount: number; optionalCount: number }[] = [];
+
+      for (const place of validPlaces) {
+        const placeName = sanitizeDiskName(place.name, 'Место');
+        const placeFolder = await ensureSubfolder(dealFolder.ID, placeName);
+        if (!placeFolder?.ID) throw new Error(`Не удалось создать папку «${placeName}»`);
+
+        const files: { label: string; file: File }[] = [
+          ...place.general.map(file => ({ label: 'Общий_вид', file })),
+          ...place.optional.map(file => ({ label: 'Доп_фото', file }))
+        ];
+        for (let i = 0; i < files.length; i++) {
+          uploaded += 1;
+          setShipUploadStatus(`Загрузка ${uploaded} / ${totalFiles} (${placeName})…`);
+          const entry = files[i];
+          const fileName = `${entry.label}_${ts}_${i + 1}.jpg`;
+          const init = await window.b24.rest('disk.folder.uploadfile', {
+            id: placeFolder.ID,
+            'data[NAME]': fileName,
+            generateUniqueName: 'true'
+          });
+          const uploadUrl = init?.result?.uploadUrl;
+          const fieldName = init?.result?.field || 'file';
+          if (uploadUrl) {
+            const b64 = await fileToBase64(entry.file);
+            await window.b24.uploadDiskFile({
+              uploadUrl,
+              fieldName,
+              fileName,
+              base64Data: b64,
+              mimeType: entry.file.type || 'image/jpeg'
+            });
+          }
+        }
+        placesSummary.push({ name: placeName, generalCount: place.general.length, optionalCount: place.optional.length });
+      }
+
+      // Resolve folder URL + optional public external link
+      let folderUrl = String(dealFolder.DETAIL_URL || '');
+      try {
+        const fGet = await window.b24.rest('disk.folder.get', { id: dealFolder.ID });
+        if (fGet?.result?.DETAIL_URL) folderUrl = String(fGet.result.DETAIL_URL);
+      } catch {}
+      if (folderUrl.startsWith('/') && session?.portalDomain) {
+        folderUrl = `https://${session.portalDomain}${folderUrl}`;
+      }
+      let externalUrl = '';
+      try {
+        const ext = await window.b24.rest('disk.folder.getexternallink', { id: dealFolder.ID });
+        if (typeof ext?.result === 'string' && ext.result.startsWith('http')) externalUrl = ext.result;
+      } catch {}
+
+      const info: UploadedShipInfo = {
+        folderId: String(dealFolder.ID),
+        folderName: dealFolderTitle,
+        folderUrl,
+        externalUrl: externalUrl || undefined,
+        dealId: taskCrmDealId,
+        dealTitle: taskCrmDealTitle || dealFolderTitle,
+        places: placesSummary,
+        totalPhotos: totalFiles,
+        uploadedAt: new Date().toISOString()
+      };
+      setShipUploadsByTask(prev => {
+        const next = { ...prev, [String(selectedTask.id)]: info };
+        localStorage.setItem('b24_ship_uploads', JSON.stringify(next));
+        return next;
+      });
+      setShowShipPhotoModal(false);
+      showToast(`Загружено ${totalFiles} фото по ${validPlaces.length} местам`);
+    } catch (err: any) {
+      showToast(err?.message || 'Ошибка загрузки фото отгрузки');
+    } finally {
+      setShipUploading(false);
+      setShipUploadStatus('');
+    }
+  };
+
+  const completeShipment = async () => {
+    if (!selectedTask) return;
+    const shipInfo = shipUploadsByTask[String(selectedTask.id)];
+    const targetDealId = shipInfo?.dealId || taskCrmDealId;
+    let commentStatus = '';
+
+    if (targetDealId && shipInfo) {
+      const linkLine = shipInfo.externalUrl || shipInfo.folderUrl;
+      const lines = [
+        `📦 Отгружено — фотофиксация по местам (${shipInfo.places.length} мест, ${shipInfo.totalPhotos} фото)`,
+        ...shipInfo.places.map(p => `• ${p.name}: общий вид — ${p.generalCount}${p.optionalCount ? `, доп. — ${p.optionalCount}` : ''}`)
+      ];
+      if (linkLine) lines.push(`Ссылка на фото (Битрикс24 Диск): ${linkLine}`);
+      if (shipInfo.externalUrl && shipInfo.folderUrl && shipInfo.externalUrl !== shipInfo.folderUrl) {
+        lines.push(`Папка на портале: ${shipInfo.folderUrl}`);
+      }
+      const cRes = await window.b24.rest('crm.timeline.comment.add', {
+        'fields[ENTITY_ID]': targetDealId,
+        'fields[ENTITY_TYPE]': 'deal',
+        'fields[COMMENT]': lines.join('\n')
+      });
+      const commentId = cRes?.result;
+      if (commentId) {
+        try {
+          const pinRes = await window.b24.rest('crm.timeline.item.pin', {
+            id: commentId,
+            ownerTypeId: 2,
+            ownerId: targetDealId
+          });
+          commentStatus = pinRes?.error
+            ? ' (комментарий добавлен в сделку)'
+            : ' (комментарий добавлен и закреплён в сделке)';
+        } catch {
+          commentStatus = ' (комментарий добавлен в сделку)';
+        }
+      }
+    }
+
+    await runTaskAction(selectedTask.id, 'complete', `Отмечено «Отгружено»${commentStatus}`);
   };
 
   const loadQcFolder = async (stack: any[]) => {
@@ -1085,7 +1312,7 @@ export default function App() {
               <button className="btn success sm" onClick={() => runTaskAction(selectedTask.id, 'complete', 'Отмечено «Получено»')}>Получено</button>
             )}
             {modeHint === 'ship' && (
-              <button className="btn success sm" onClick={() => runTaskAction(selectedTask.id, 'complete', 'Отмечено «Отгружено»')}>Отгружено</button>
+              <button className="btn success sm" onClick={completeShipment}>Отгружено</button>
             )}
             {!modeHint && String(selectedTask.status) !== '5' && (
               <button className="btn success sm" onClick={() => runTaskAction(selectedTask.id, 'complete', 'Задача завершена')}>Завершить</button>
@@ -1117,14 +1344,43 @@ export default function App() {
           </div>
         )}
 
-        {/* Storekeeper Power of Attorney banner */}
-        {modeHint === 'ship' && (
-          <div className={`poa-banner ${hasPoa ? 'ok' : 'warn'}`}>
-            <strong>{hasPoa ? '✓ Доверенность / доверительное письмо найдены' : '⚠ Доверенность в CRM не найдена'}</strong>
-            {poaHits.slice(0, 2).map((c, i) => <span key={i} style={{ fontSize: 12 }}>• {cleanText(c.COMMENT).slice(0, 140)}</span>)}
-            {poaFileHits.slice(0, 2).map((f, i) => <span key={i} style={{ fontSize: 12 }}>Файл: {f.name}</span>)}
-          </div>
-        )}
+        {/* Storekeeper Power of Attorney & Shipment Photos */}
+        {modeHint === 'ship' && (() => {
+          const uploadedShip = shipUploadsByTask[String(selectedTask.id)];
+          return (
+            <>
+              <div className={`poa-banner ${hasPoa ? 'ok' : 'warn'}`}>
+                <strong>{hasPoa ? '✓ Доверенность / доверительное письмо найдены' : '⚠ Доверенность в CRM не найдена'}</strong>
+                {poaHits.slice(0, 2).map((c, i) => <span key={i} style={{ fontSize: 12 }}>• {cleanText(c.COMMENT).slice(0, 140)}</span>)}
+                {poaFileHits.slice(0, 2).map((f, i) => <span key={i} style={{ fontSize: 12 }}>Файл: {f.name}</span>)}
+              </div>
+              <div className="row between wrap" style={{ background: 'var(--surface-muted)', padding: '8px 10px', borderRadius: 10 }}>
+                <div className="col" style={{ gap: 2 }}>
+                  <strong style={{ fontSize: 12.5 }}>Фотофиксация отгрузки по местам</strong>
+                  {uploadedShip ? (
+                    <span className="muted" style={{ fontSize: 12 }}>
+                      ✓ Загружено: {uploadedShip.places.length} мест · {uploadedShip.totalPhotos} фото ({uploadedShip.folderName})
+                    </span>
+                  ) : (
+                    <span className="muted" style={{ fontSize: 12 }}>
+                      Папка: Отгрузки / {taskCrmDealTitle || stripShipPrefix(String(selectedTask.title || '')) || '...'}
+                    </span>
+                  )}
+                </div>
+                <div className="row">
+                  {uploadedShip?.folderUrl && (
+                    <button className="btn sm" onClick={() => window.b24.openExternal(uploadedShip.externalUrl || uploadedShip.folderUrl)}>
+                      Открыть папку
+                    </button>
+                  )}
+                  <button className="btn primary sm" onClick={openShipPhotoModal}>
+                    <Camera size={13} /> {uploadedShip ? 'Добавить фото' : 'Фото по местам'}
+                  </button>
+                </div>
+              </div>
+            </>
+          );
+        })()}
 
         {/* CRM Files */}
         {(modeHint || taskCrmFiles.length > 0) && (
@@ -1891,6 +2147,92 @@ export default function App() {
                 ))}
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {showShipPhotoModal && selectedTask && (
+        <div className="modal-backdrop" onClick={() => !shipUploading && setShowShipPhotoModal(false)}>
+          <div className="card modal col" style={{ maxWidth: 560, maxHeight: '86vh', overflowY: 'auto' }} onClick={e => e.stopPropagation()}>
+            <div className="row between">
+              <h3>Фотофиксация отгрузки по местам</h3>
+              <button className="btn sm" onClick={() => setShowShipPhotoModal(false)} disabled={shipUploading}>Закрыть</button>
+            </div>
+            <div className="muted" style={{ fontSize: 12 }}>
+              Отгрузки / {shipFolderName || '...'} / {shipPlaces.map(p => p.name || 'Место').join(', ')}
+            </div>
+            <input
+              className="input"
+              placeholder="Название сделки (папка на Диске)"
+              value={shipFolderName}
+              onChange={e => setShipFolderName(e.target.value)}
+            />
+            <div className="col" style={{ gap: 10 }}>
+              {shipPlaces.map((place, idx) => (
+                <div key={place.id} style={{ background: 'var(--surface-muted)', padding: '10px 12px', borderRadius: 12 }} className="col">
+                  <div className="row between">
+                    <input
+                      className="input"
+                      style={{ maxWidth: 260 }}
+                      value={place.name}
+                      placeholder={`Место ${idx + 1}`}
+                      onChange={e => setShipPlaces(prev => prev.map(p => p.id === place.id ? { ...p, name: e.target.value } : p))}
+                    />
+                    {shipPlaces.length > 1 && (
+                      <button
+                        className="btn sm"
+                        onClick={() => setShipPlaces(prev => prev.filter(p => p.id !== place.id))}
+                        disabled={shipUploading}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    )}
+                  </div>
+                  <label className="col" style={{ gap: 4 }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                      Общий вид места * ({place.general.length}) {place.general.length > 0 ? '✓' : ''}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      disabled={shipUploading}
+                      onChange={e => {
+                        const files = Array.from(e.target.files || []);
+                        setShipPlaces(prev => prev.map(p => p.id === place.id ? { ...p, general: files } : p));
+                      }}
+                    />
+                  </label>
+                  <label className="col" style={{ gap: 4 }}>
+                    <span style={{ fontSize: 12.5 }}>Дополнительные фото (необязательно: {place.optional.length})</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      disabled={shipUploading}
+                      onChange={e => {
+                        const files = Array.from(e.target.files || []);
+                        setShipPlaces(prev => prev.map(p => p.id === place.id ? { ...p, optional: files } : p));
+                      }}
+                    />
+                  </label>
+                </div>
+              ))}
+            </div>
+            <button className="btn sm" onClick={addShipPlace} disabled={shipUploading} style={{ alignSelf: 'flex-start' }}>
+              <Plus size={13} /> Добавить место
+            </button>
+            {shipUploadStatus && <div className="muted" style={{ fontSize: 12 }}>{shipUploadStatus}</div>}
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button className="btn" onClick={() => setShowShipPhotoModal(false)} disabled={shipUploading}>Отмена</button>
+              <button
+                className="btn primary"
+                onClick={uploadShipPhotos}
+                disabled={shipUploading || shipPlaces.some(p => !p.name.trim() || p.general.length === 0)}
+              >
+                {shipUploading ? 'Загрузка…' : 'Загрузить на Диск'}
+              </button>
+            </div>
           </div>
         </div>
       )}
