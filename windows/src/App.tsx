@@ -6,6 +6,7 @@ import {
   Camera,
   CheckCircle2,
   CheckSquare,
+  Download,
   Folder,
   FolderKanban,
   LayoutGrid,
@@ -43,6 +44,20 @@ import {
   stripAssemblyPrefix
 } from './helpers';
 
+interface AppUpdateInfo {
+  currentVersion: string;
+  hasUpdate: boolean;
+  latestVersion?: string;
+  tagName?: string;
+  name?: string;
+  body?: string;
+  htmlUrl?: string;
+  downloadUrl?: string | null;
+  assetName?: string;
+  assetSize?: number;
+  error?: string;
+}
+
 declare global {
   interface Window {
     b24: {
@@ -59,6 +74,10 @@ declare global {
       }) => Promise<any>;
       openExternal: (url: string) => Promise<void>;
       notify: (title: string, body: string) => Promise<boolean>;
+      getVersion: () => Promise<string>;
+      checkUpdate: () => Promise<AppUpdateInfo>;
+      downloadUpdate: (url: string, fileName: string) => Promise<{ ok?: boolean; path?: string; opened?: boolean; message?: string; error?: string }>;
+      onUpdateProgress: (cb: (data: { received: number; total: number; percent: number }) => void) => () => void;
     };
   }
 }
@@ -180,6 +199,15 @@ export default function App() {
   const [unreadCount, setUnreadCount] = useState(0);
   const lastNotifyIdRef = useRef<number>(Number(localStorage.getItem('b24_last_notify_id') || '0'));
 
+  // App updates
+  const [appVersion, setAppVersion] = useState('2.1.0');
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateStatusText, setUpdateStatusText] = useState('');
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [updateDownloading, setUpdateDownloading] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState(0);
+
   const [toast, setToast] = useState('');
   const showToast = (msg: string) => {
     setToast(msg);
@@ -199,13 +227,60 @@ export default function App() {
     localStorage.setItem('b24_win_notify', desktopNotify ? '1' : '0');
   }, [desktopNotify]);
 
+  const checkForUpdates = async (manual = false) => {
+    setUpdateChecking(true);
+    if (manual) setUpdateStatusText('Проверка обновлений…');
+    try {
+      const info = await window.b24.checkUpdate();
+      setUpdateInfo(info);
+      if (info?.error) {
+        if (manual) {
+          setUpdateStatusText(`Не удалось проверить: ${info.error}`);
+          showToast(`Ошибка проверки обновлений: ${info.error}`);
+        }
+      } else if (info?.hasUpdate) {
+        setUpdateStatusText(`Доступна новая версия v${info.latestVersion}`);
+        setShowUpdateModal(true);
+      } else {
+        setUpdateStatusText(`У вас актуальная версия (v${info?.currentVersion || appVersion})`);
+        if (manual) showToast(`У вас актуальная версия (v${info?.currentVersion || appVersion})`);
+      }
+    } finally {
+      setUpdateChecking(false);
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    if (!updateInfo?.downloadUrl) {
+      if (updateInfo?.htmlUrl) window.b24.openExternal(updateInfo.htmlUrl);
+      return;
+    }
+    setUpdateDownloading(true);
+    setUpdateProgress(0);
+    const res = await window.b24.downloadUpdate(
+      updateInfo.downloadUrl,
+      updateInfo.assetName || `Bitrix24Tasks-${updateInfo.latestVersion}-x64.exe`
+    );
+    setUpdateDownloading(false);
+    if (res?.error) {
+      showToast(`Ошибка скачивания: ${res.error}`);
+      return;
+    }
+    setUpdateProgress(100);
+    showToast(res?.opened ? 'Обновление скачано и запущено' : (res?.message || 'Файл сохранён в Загрузки'));
+  };
+
   useEffect(() => {
+    window.b24.getVersion().then(v => { if (v) setAppVersion(v); }).catch(() => {});
+    const off = window.b24.onUpdateProgress(p => setUpdateProgress(p.percent || 0));
     window.b24.getSession().then(s => {
       if (s) {
         setSession(s);
         setDomainInput(s.portalDomain);
       }
     });
+    checkForUpdates(false);
+    return () => { off(); };
   }, []);
 
   useEffect(() => {
@@ -909,7 +984,7 @@ export default function App() {
     { id: 'crm', label: 'CRM', icon: <Briefcase size={17} /> },
     { id: 'reports', label: 'Отчёты', icon: <BarChart3 size={17} /> },
     { id: 'notifications', label: 'Уведомления', icon: <Bell size={17} />, badge: unreadCount || undefined, alert: unreadCount > 0 },
-    { id: 'settings', label: 'Настройки', icon: <Settings size={17} /> }
+    { id: 'settings', label: 'Настройки', icon: <Settings size={17} />, badge: updateInfo?.hasUpdate ? 1 : undefined, alert: Boolean(updateInfo?.hasUpdate) }
   ];
 
   const onNav = (id: Section) => {
@@ -1531,6 +1606,27 @@ export default function App() {
           <div className="col" style={{ gap: 16, maxWidth: 800 }}>
             <h2>Настройки</h2>
             <div className="card col">
+              <div className="row between wrap">
+                <div className="col" style={{ gap: 2 }}>
+                  <strong>Обновление приложения</strong>
+                  <span className="muted" style={{ fontSize: 12.5 }}>
+                    Текущая версия: <strong>v{appVersion}</strong>
+                    {updateStatusText ? ` · ${updateStatusText}` : ''}
+                  </span>
+                </div>
+                <div className="row">
+                  {updateInfo?.hasUpdate && (
+                    <button className="btn primary sm" onClick={() => setShowUpdateModal(true)}>
+                      <Download size={13} /> Обновить до v{updateInfo.latestVersion}
+                    </button>
+                  )}
+                  <button className="btn sm" onClick={() => checkForUpdates(true)} disabled={updateChecking}>
+                    <RefreshCw size={13} /> {updateChecking ? 'Проверка…' : 'Проверить обновления'}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div className="card col">
               <strong>Системные уведомления Windows</strong>
               <label className="row" style={{ cursor: 'pointer' }}>
                 <input type="checkbox" checked={desktopNotify} onChange={e => setDesktopNotify(e.target.checked)} />
@@ -1666,6 +1762,56 @@ export default function App() {
               <button className="btn" onClick={() => setShowQcUploadModal(false)} disabled={qcUploading}>Отмена</button>
               <button className="btn primary" onClick={uploadQcFiles} disabled={qcUploading || !qcUploadParent.trim() || !qcUploadSerial.trim() || !qcPhotoGeneral.length || !qcPhotoKit.length}>
                 {qcUploading ? 'Загрузка…' : 'Загрузить на Диск'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showUpdateModal && updateInfo?.hasUpdate && (
+        <div className="modal-backdrop" onClick={() => !updateDownloading && setShowUpdateModal(false)}>
+          <div className="card modal col" onClick={e => e.stopPropagation()}>
+            <div className="row between">
+              <div className="row">
+                <Download size={18} style={{ color: 'var(--accent)' }} />
+                <h3>Доступно обновление</h3>
+              </div>
+              <span className="pill green">v{updateInfo.currentVersion} → v{updateInfo.latestVersion}</span>
+            </div>
+            <div style={{ fontSize: 13.5, fontWeight: 600 }}>{updateInfo.name || updateInfo.tagName}</div>
+            {updateInfo.body ? (
+              <div style={{ background: 'var(--surface-muted)', padding: '10px 12px', borderRadius: 10, fontSize: 12.5, whiteSpace: 'pre-wrap', maxHeight: 240, overflowY: 'auto' }}>
+                <strong style={{ display: 'block', marginBottom: 4 }}>Что нового:</strong>
+                {updateInfo.body}
+              </div>
+            ) : (
+              <div className="muted" style={{ fontSize: 12.5 }}>Описание изменений не указано.</div>
+            )}
+            {updateInfo.assetSize ? (
+              <span className="muted" style={{ fontSize: 12 }}>
+                Файл: {updateInfo.assetName} ({(updateInfo.assetSize / 1024 / 1024).toFixed(1)} МБ)
+              </span>
+            ) : null}
+            {updateDownloading && (
+              <div className="col" style={{ gap: 4 }}>
+                <div className="row between" style={{ fontSize: 12 }}>
+                  <span>Загрузка обновления…</span>
+                  <strong>{updateProgress}%</strong>
+                </div>
+                <div style={{ height: 8, background: 'var(--surface-muted)', borderRadius: 99, overflow: 'hidden' }}>
+                  <div style={{ height: '100%', width: `${updateProgress}%`, background: 'var(--accent)', transition: 'width 0.15s ease' }} />
+                </div>
+              </div>
+            )}
+            <div className="row wrap" style={{ justifyContent: 'flex-end' }}>
+              <button className="btn" onClick={() => setShowUpdateModal(false)} disabled={updateDownloading}>Позже</button>
+              {updateInfo.htmlUrl && (
+                <button className="btn" onClick={() => window.b24.openExternal(updateInfo.htmlUrl!)} disabled={updateDownloading}>
+                  Открыть на GitHub
+                </button>
+              )}
+              <button className="btn primary" onClick={handleDownloadUpdate} disabled={updateDownloading}>
+                <Download size={14} /> {updateDownloading ? `Загрузка ${updateProgress}%…` : 'Скачать и запустить'}
               </button>
             </div>
           </div>
