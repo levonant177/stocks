@@ -1,16 +1,47 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BarChart3,
   Bell,
   Briefcase,
+  Camera,
   CheckCircle2,
+  CheckSquare,
+  Folder,
   FolderKanban,
+  LayoutGrid,
+  List,
   LogOut,
+  Paperclip,
   Plus,
   RefreshCw,
+  Send,
   Settings,
+  Sparkles,
   Trash2,
+  Truck,
   Wrench
 } from 'lucide-react';
+import {
+  CrmTab,
+  LAYOUTS,
+  LayoutId,
+  ReportPeriod,
+  STATUS_LABELS,
+  Section,
+  THEMES,
+  ThemeId,
+  cleanText,
+  deadlineCountdown,
+  extractInvoice6,
+  extractProductName,
+  fmtDate,
+  fmtMoney,
+  generateSerials,
+  isPowerOfAttorneyText,
+  parseSerialExpectation,
+  resolveTimelineFiles,
+  stripAssemblyPrefix
+} from './helpers';
 
 declare global {
   interface Window {
@@ -19,52 +50,34 @@ declare global {
       login: (domain: string) => Promise<any>;
       logout: () => Promise<any>;
       rest: (method: string, params?: Record<string, any>, httpMethod?: string) => Promise<any>;
+      uploadDiskFile: (payload: {
+        uploadUrl: string;
+        fieldName?: string;
+        fileName: string;
+        base64Data: string;
+        mimeType?: string;
+      }) => Promise<any>;
       openExternal: (url: string) => Promise<void>;
+      notify: (title: string, body: string) => Promise<boolean>;
     };
   }
 }
 
-type Section = 'tasks' | 'projects' | 'production' | 'crm' | 'notifications' | 'settings';
-type CrmTab = 'deals' | 'leads' | 'contacts' | 'companies' | 'activities';
-type ThemeId = 'liquid_glass' | 'obsidian_dark' | 'warm_bento' | 'mint_aurora' | 'cyber_slate' | 'minimal_paper';
-type LayoutId = 'side_rail' | 'top_hub' | 'classic_dock';
-
-const THEMES: { id: ThemeId; name: string; desc: string }[] = [
-  { id: 'liquid_glass', name: 'Liquid Glass', desc: 'OriginOS 7 × Telegram iOS' },
-  { id: 'obsidian_dark', name: 'Obsidian Dark', desc: 'AMOLED графит и неон' },
-  { id: 'warm_bento', name: 'Warm Bento', desc: 'Тёплый крем и терракота' },
-  { id: 'mint_aurora', name: 'Mint Aurora', desc: 'Свежее изумрудное стекло' },
-  { id: 'cyber_slate', name: 'Cyber Slate', desc: 'Строгая геометрия и лайм' },
-  { id: 'minimal_paper', name: 'Minimal Paper', desc: 'Плоская графика без теней' }
-];
-
-const LAYOUTS: { id: LayoutId; name: string; desc: string }[] = [
-  { id: 'side_rail', name: 'Боковой навигатор', desc: 'Максимум места для ПК (Linear / Discord)' },
-  { id: 'top_hub', name: 'Верхняя панель', desc: 'Навигация сверху (Arc / Notion)' },
-  { id: 'classic_dock', name: 'Парящий док', desc: 'Капсула снизу (OriginOS / iOS)' }
-];
-
-const STATUS_LABELS: Record<string, string> = {
-  '2': 'Ждёт выполнения',
-  '3': 'Выполняется',
-  '4': 'Ждёт контроля',
-  '5': 'Завершена',
-  '6': 'Отложена'
-};
-
-function fmtDate(raw?: string | null): string {
-  if (!raw) return '—';
-  const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) return String(raw).slice(0, 10);
-  return d.toLocaleDateString('ru-RU');
+function getStageTone(color?: string) {
+  if (!color) return {};
+  const hex = color.replace('#', '').trim();
+  if (hex.length !== 6) return {};
+  return { background: `#${hex}28`, color: `#${hex}`, border: `1px solid #${hex}55` };
 }
 
-function cleanText(raw?: string | null): string {
-  return String(raw || '')
-    .replace(/\[\/?[A-Za-z]+(?:=[^\]]*)?\]/g, '')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .trim();
+function isNotificationUnread(n: any): boolean {
+  const raw = String(n?.notify_read ?? n?.read ?? 'Y').trim().toLowerCase();
+  return raw === 'n' || raw === 'false' || raw === '0';
+}
+
+function sanitizeDiskName(raw: string, fallback: string): string {
+  const c = String(raw || '').replace(/[\\/:*?"<>|\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().replace(/[. ]+$/, '');
+  return (c || fallback).slice(0, 100);
 }
 
 export default function App() {
@@ -76,40 +89,101 @@ export default function App() {
   const [section, setSection] = useState<Section>('tasks');
   const [theme, setTheme] = useState<ThemeId>((localStorage.getItem('b24_theme') as ThemeId) || 'liquid_glass');
   const [layout, setLayout] = useState<LayoutId>((localStorage.getItem('b24_layout') as LayoutId) || 'side_rail');
+  const [desktopNotify, setDesktopNotify] = useState(localStorage.getItem('b24_win_notify') !== '0');
 
+  // Core data
   const [tasks, setTasks] = useState<any[]>([]);
+  const [projects, setProjects] = useState<any[]>([]);
+  const [stagesCache, setStagesCache] = useState<Record<string, any[]>>({});
   const [hideCompleted, setHideCompleted] = useState(true);
+  const [taskStatusFilter, setTaskStatusFilter] = useState<'all' | '3' | '2' | '5'>('all');
   const [taskSearch, setTaskSearch] = useState('');
+  const [showCreateTask, setShowCreateTask] = useState(false);
+  const [newTaskTitle, setNewTaskTitle] = useState('');
+  const [newTaskDesc, setNewTaskDesc] = useState('');
+
+  // Selected task details
   const [selectedTask, setSelectedTask] = useState<any>(null);
   const [taskChecklist, setTaskChecklist] = useState<any[]>([]);
   const [taskComments, setTaskComments] = useState<any[]>([]);
+  const [parentComments, setParentComments] = useState<any[]>([]);
+  const [showParentComments, setShowParentComments] = useState(false);
+  const [taskCrmFiles, setTaskCrmFiles] = useState<{ id: string; name: string; url: string }[]>([]);
+  const [taskCrmTimeline, setTaskCrmTimeline] = useState<any[]>([]);
+  const [taskCrmLabel, setTaskCrmLabel] = useState('');
   const [commentDraft, setCommentDraft] = useState('');
+  const [checklistDraft, setChecklistDraft] = useState('');
   const [serialDraft, setSerialDraft] = useState('');
+  const [kitNomenclature, setKitNomenclature] = useState('');
+  const [showProductsModal, setShowProductsModal] = useState(false);
+  const [productCandidates, setProductCandidates] = useState<string[]>([]);
+  const [selectedProductIdx, setSelectedProductIdx] = useState<Set<number>>(new Set());
 
-  const [projects, setProjects] = useState<any[]>([]);
+  // Projects / Production
   const [selectedProject, setSelectedProject] = useState<any>(null);
   const [projectTasks, setProjectTasks] = useState<any[]>([]);
   const [projectStages, setProjectStages] = useState<any[]>([]);
+  const [projectStageFilter, setProjectStageFilter] = useState<string | null>(null);
   const [prodMode, setProdMode] = useState<'assembler' | 'coordinator' | 'all'>('assembler');
 
+  // Storekeeper
+  const [storeMode, setStoreMode] = useState<'receive' | 'ship'>('receive');
+  const [storeSearch, setStoreSearch] = useState('');
+  const [storeShowAll, setStoreShowAll] = useState(false);
+
+  // QC / Disk
+  const [qcRoot, setQcRoot] = useState<any>(null);
+  const [qcStack, setQcStack] = useState<any[]>([]);
+  const [qcFolders, setQcFolders] = useState<any[]>([]);
+  const [qcFiles, setQcFiles] = useState<any[]>([]);
+  const [qcSearch, setQcSearch] = useState('');
+  const [qcUploading, setQcUploading] = useState(false);
+  const [qcUploadParent, setQcUploadParent] = useState('');
+  const [qcUploadProduct, setQcUploadProduct] = useState('');
+  const [qcUploadSerial, setQcUploadSerial] = useState('');
+  const [qcPhotoGeneral, setQcPhotoGeneral] = useState<File[]>([]);
+  const [qcPhotoKit, setQcPhotoKit] = useState<File[]>([]);
+  const [qcPhotoLabel, setQcPhotoLabel] = useState<File[]>([]);
+  const [qcPhotoPack, setQcPhotoPack] = useState<File[]>([]);
+  const [showQcUploadModal, setShowQcUploadModal] = useState(false);
+
+  // CRM
   const [crmTab, setCrmTab] = useState<CrmTab>('deals');
   const [deals, setDeals] = useState<any[]>([]);
   const [dealCategories, setDealCategories] = useState<any[]>([]);
   const [selectedCategoryId, setSelectedCategoryId] = useState('0');
   const [dealStages, setDealStages] = useState<any[]>([]);
+  const [isKanban, setIsKanban] = useState(false);
   const [leads, setLeads] = useState<any[]>([]);
   const [contacts, setContacts] = useState<any[]>([]);
   const [companies, setCompanies] = useState<any[]>([]);
   const [activities, setActivities] = useState<any[]>([]);
   const [crmSearch, setCrmSearch] = useState('');
-  const [hideCompletedAct, setHideCompletedAct] = useState(true);
+  const [selectedDeal, setSelectedDeal] = useState<any>(null);
+  const [selectedDealProducts, setSelectedDealProducts] = useState<any[]>([]);
+  const [selectedDealComments, setSelectedDealComments] = useState<any[]>([]);
 
+  // Reports
+  const [reportDeals, setReportDeals] = useState<any[]>([]);
+  const [reportProducts, setReportProducts] = useState<Record<string, any[]>>({});
+  const [reportTab, setReportTab] = useState<'products' | 'counterparties'>('products');
+  const [reportOnlyWon, setReportOnlyWon] = useState(false);
+  const [reportPeriod, setReportPeriod] = useState<ReportPeriod>('month');
+  const [reportFrom, setReportFrom] = useState('');
+  const [reportTo, setReportTo] = useState('');
+  const [reportSort, setReportSort] = useState<'revenue' | 'qty' | 'freq'>('revenue');
+  const [reportSearch, setReportSearch] = useState('');
+  const [reportLoading, setReportLoading] = useState(false);
+
+  // Notifications
   const [notifications, setNotifications] = useState<any[]>([]);
-  const [toast, setToast] = useState('');
+  const [unreadCount, setUnreadCount] = useState(0);
+  const lastNotifyIdRef = useRef<number>(Number(localStorage.getItem('b24_last_notify_id') || '0'));
 
+  const [toast, setToast] = useState('');
   const showToast = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(''), 3000);
+    setTimeout(() => setToast(''), 3200);
   };
 
   useEffect(() => {
@@ -120,6 +194,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('b24_layout', layout);
   }, [layout]);
+
+  useEffect(() => {
+    localStorage.setItem('b24_win_notify', desktopNotify ? '1' : '0');
+  }, [desktopNotify]);
 
   useEffect(() => {
     window.b24.getSession().then(s => {
@@ -134,6 +212,9 @@ export default function App() {
     if (!session) return;
     loadTasks();
     loadProjects();
+    loadNotifications(false);
+    const timer = setInterval(() => loadNotifications(true), 60_000);
+    return () => clearInterval(timer);
   }, [session]);
 
   const checkSessionError = (res: any) => {
@@ -156,33 +237,203 @@ export default function App() {
     else setAuthError(res?.error || 'Не удалось войти');
   };
 
+  // ---- DATA LOADERS ----
+
   const loadTasks = async () => {
     setLoading(true);
-    const res = await window.b24.rest('tasks.task.list', {
+    const first = await window.b24.rest('tasks.task.list', {
       'order[ID]': 'desc',
-      'select[]': ['ID', 'TITLE', 'DESCRIPTION', 'STATUS', 'DEADLINE', 'RESPONSIBLE_ID', 'GROUP_ID', 'STAGE_ID', 'PARENT_ID', 'UF_CRM_TASK']
+      start: '0',
+      'select[]': ['ID', 'TITLE', 'DESCRIPTION', 'STATUS', 'PRIORITY', 'DEADLINE', 'RESPONSIBLE_ID', 'GROUP_ID', 'STAGE_ID', 'PARENT_ID', 'COMMENTS_COUNT', 'UF_CRM_TASK']
     }, 'GET');
+    if (checkSessionError(first)) { setLoading(false); return; }
+    let all = first?.result?.tasks || [];
+    const total = Number(first?.total || all.length);
+    const step = Number(first?.next || 50);
+    if (total > all.length) {
+      const offsets: number[] = [];
+      for (let off = step; off < Math.min(total, 500); off += step) offsets.push(off);
+      const rest = await Promise.all(offsets.map(off =>
+        window.b24.rest('tasks.task.list', {
+          'order[ID]': 'desc',
+          start: String(off),
+          'select[]': ['ID', 'TITLE', 'DESCRIPTION', 'STATUS', 'PRIORITY', 'DEADLINE', 'RESPONSIBLE_ID', 'GROUP_ID', 'STAGE_ID', 'PARENT_ID', 'COMMENTS_COUNT', 'UF_CRM_TASK']
+        }, 'GET')
+      ));
+      rest.forEach(r => { if (Array.isArray(r?.result?.tasks)) all = all.concat(r.result.tasks); });
+    }
+    const unique = Array.from(new Map(all.map((t: any) => [String(t.id), t])).values());
+    setTasks(unique);
     setLoading(false);
-    if (checkSessionError(res)) return;
-    setTasks(res?.result?.tasks || []);
+    preloadStagesBatch(unique);
   };
 
-  const openTask = async (task: any) => {
+  const preloadStagesBatch = async (taskList: any[]) => {
+    const gids = Array.from(new Set(
+      taskList.map(t => String(t.groupId || '0').trim()).filter(g => g && g !== '0')
+    )).filter(g => !stagesCache[g]).slice(0, 50);
+    if (!gids.length) return;
+    const params: Record<string, any> = { halt: '0' };
+    gids.forEach(g => { params[`cmd[g_${g}]`] = `task.stages.get?entityId=${g}`; });
+    const res = await window.b24.rest('batch', params);
+    const batchRes = res?.result?.result || {};
+    const updates: Record<string, any[]> = {};
+    gids.forEach(g => {
+      const raw = batchRes[`g_${g}`];
+      const vals = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' ? Object.values(raw) : []);
+      if (vals.length) {
+        updates[g] = vals.sort((a: any, b: any) => Number(a.SORT || 0) - Number(b.SORT || 0));
+      }
+    });
+    if (Object.keys(updates).length) setStagesCache(prev => ({ ...prev, ...updates }));
+  };
+
+  const loadProjects = async () => {
+    const res = await window.b24.rest('sonet_group.get', { 'ORDER[ID]': 'DESC' }, 'GET');
+    if (checkSessionError(res)) return;
+    const list = Array.isArray(res?.result) ? res.result : [];
+    setProjects(list);
+    const prod = list.find((p: any) => String(p.NAME || '').toLowerCase().includes('производств')) || list[0];
+    if (prod && !selectedProject) openProject(prod);
+  };
+
+  const openProject = async (project: any) => {
+    setSelectedProject(project);
+    setProjectStageFilter(null);
+    const [tRes, sRes] = await Promise.all([
+      window.b24.rest('tasks.task.list', {
+        'filter[GROUP_ID]': project.ID,
+        'order[ID]': 'desc',
+        'select[]': ['ID', 'TITLE', 'DESCRIPTION', 'STATUS', 'DEADLINE', 'STAGE_ID', 'PARENT_ID', 'GROUP_ID', 'COMMENTS_COUNT', 'UF_CRM_TASK']
+      }, 'GET'),
+      window.b24.rest('task.stages.get', { entityId: project.ID })
+    ]);
+    const list = tRes?.result?.tasks || [];
+    setProjectTasks(list);
+    const sRaw = sRes?.result || {};
+    const stages = (Array.isArray(sRaw) ? sRaw : Object.values(sRaw))
+      .sort((a: any, b: any) => Number(a.SORT || 0) - Number(b.SORT || 0));
+    setProjectStages(stages);
+    setStagesCache(prev => ({ ...prev, [String(project.ID)]: stages }));
+  };
+
+  const openTask = async (task: any, modeHint?: 'receive' | 'ship') => {
     setSelectedTask(task);
-    const [clRes, cmRes] = await Promise.all([
+    setShowParentComments(false);
+    setTaskCrmFiles([]);
+    setTaskCrmTimeline([]);
+    setTaskCrmLabel('');
+    setSerialDraft('');
+    setKitNomenclature('');
+    const parentTask = task.parentId && task.parentId !== '0'
+      ? (projectTasks.find(t => String(t.id) === String(task.parentId)) || tasks.find(t => String(t.id) === String(task.parentId)))
+      : null;
+
+    const [clRes, cmRes, pCmRes] = await Promise.all([
       window.b24.rest('task.checklistitem.getlist', { TASKID: task.id }),
-      window.b24.rest('task.commentitem.getlist', { TASKID: task.id, 'ORDER[ID]': 'asc' })
+      window.b24.rest('task.commentitem.getlist', { TASKID: task.id, 'ORDER[ID]': 'asc' }),
+      parentTask ? window.b24.rest('task.commentitem.getlist', { TASKID: parentTask.id, 'ORDER[ID]': 'asc' }) : Promise.resolve(null)
     ]);
     setTaskChecklist(Array.isArray(clRes?.result) ? clRes.result : []);
     setTaskComments(Array.isArray(cmRes?.result) ? cmRes.result : []);
+    setParentComments(Array.isArray(pCmRes?.result) ? pCmRes.result : []);
+
+    // Resolve CRM timeline & files (explicit binding OR deal title without Получение/Отгрузить)
+    const rawBindings: string[] = Array.isArray(task.ufCrmTask) ? task.ufCrmTask : [];
+    const dealBind = rawBindings.find(b => b.startsWith('D_'));
+    let entityType = '';
+    let entityId = '';
+    if (dealBind) {
+      entityType = 'deal';
+      entityId = dealBind.slice(2);
+      setTaskCrmLabel(`Сделка #${entityId}`);
+    } else if (modeHint) {
+      const stripRe = modeHint === 'receive' ? /\bполучение\b/gi : /\bотгрузить\b/gi;
+      const query = String(task.title || '').replace(stripRe, '').replace(/^\s*[-—:·|]+\s*/, '').trim();
+      if (query) {
+        const dRes = await window.b24.rest('crm.deal.list', { 'filter[%TITLE]': query, 'order[ID]': 'DESC', 'select[]': ['ID', 'TITLE'] }, 'GET');
+        const found = (dRes?.result || []).find((d: any) => String(d.TITLE).toLowerCase() === query.toLowerCase()) || dRes?.result?.[0];
+        if (found) {
+          entityType = 'deal';
+          entityId = String(found.ID);
+          setTaskCrmLabel(`Сделка: ${found.TITLE}`);
+        }
+      }
+    }
+    if (entityType && entityId) {
+      const tRes = await window.b24.rest('crm.timeline.comment.list', {
+        'filter[ENTITY_ID]': entityId,
+        'filter[ENTITY_TYPE]': entityType,
+        'order[ID]': 'DESC',
+        'select[]': ['ID', 'CREATED', 'COMMENT', 'FILES']
+      }, 'GET');
+      const timeline = Array.isArray(tRes?.result) ? tRes.result : [];
+      setTaskCrmTimeline(timeline);
+      setTaskCrmFiles(timeline.flatMap(resolveTimelineFiles));
+    }
+  };
+
+  const createTask = async () => {
+    if (!newTaskTitle.trim()) return;
+    await window.b24.rest('tasks.task.add', {
+      'fields[TITLE]': newTaskTitle.trim(),
+      'fields[DESCRIPTION]': newTaskDesc.trim(),
+      'fields[RESPONSIBLE_ID]': session?.userId || undefined
+    });
+    setNewTaskTitle('');
+    setNewTaskDesc('');
+    setShowCreateTask(false);
+    showToast('Задача создана');
+    loadTasks();
+  };
+
+  const runTaskAction = async (taskId: string, action: 'start' | 'pause' | 'complete' | 'renew' | 'defer', label: string) => {
+    const res = await window.b24.rest(`tasks.task.${action}`, { taskId });
+    if (res?.error) { showToast(res.error_description || res.error); return; }
+    showToast(label);
+    loadTasks();
+    if (selectedProject) openProject(selectedProject);
+    if (selectedTask && String(selectedTask.id) === String(taskId) && action === 'complete') setSelectedTask(null);
+  };
+
+  const moveTaskStage = async (taskId: string, stageId: string, stageTitle?: string) => {
+    const res = await window.b24.rest('task.stages.movetask', { id: taskId, stageId });
+    if (res?.error) { showToast(res.error_description || res.error); return; }
+    showToast(stageTitle ? `Переведено в «${stageTitle}»` : 'Стадия обновлена');
+    if (selectedProject) openProject(selectedProject);
+    loadTasks();
+  };
+
+  const addChecklistItem = async (taskId: string, title: string) => {
+    if (!title.trim()) return;
+    await window.b24.rest('task.checklistitem.add', { TASKID: taskId, 'FIELDS[TITLE]': title.trim() });
+    setChecklistDraft('');
+    if (selectedTask) openTask(selectedTask);
+  };
+
+  const toggleChecklist = async (item: any) => {
+    if (!selectedTask) return;
+    const isComplete = String(item.IS_COMPLETE).toUpperCase() === 'Y';
+    await window.b24.rest(isComplete ? 'task.checklistitem.renew' : 'task.checklistitem.complete', {
+      TASKID: selectedTask.id,
+      ITEMID: item.ID
+    });
+    const clRes = await window.b24.rest('task.checklistitem.getlist', { TASKID: selectedTask.id });
+    setTaskChecklist(Array.isArray(clRes?.result) ? clRes.result : []);
   };
 
   const addSerials = async () => {
     if (!selectedTask || !serialDraft.trim()) return;
-    const entries = serialDraft.split(/[,;\n]+/).map(s => s.trim()).filter(Boolean);
+    const exp = parseSerialExpectation(String(selectedTask.title || ''));
+    const nom = kitNomenclature.trim();
+    const entries = serialDraft
+      .split(/[,;\n]+/)
+      .map(s => s.trim())
+      .filter(Boolean)
+      .map(sn => (exp.isKit && nom && !sn.includes('(') ? `${sn} (${nom})` : sn));
     if (!entries.length) return;
 
-    let header = taskChecklist.find(i => i.IS_COMPLETE === undefined || String(i.PARENT_ID) === '0' && String(i.TITLE).trim().toLowerCase() === 'серийные номера');
+    const header = taskChecklist.find(i => String(i.PARENT_ID) === '0' && String(i.TITLE || '').trim().toLowerCase() === 'серийные номера');
     let headerId = header?.ID || null;
     let remaining = entries;
 
@@ -204,95 +455,134 @@ export default function App() {
         });
       }
     }
-
     for (const sn of remaining) {
       const params: any = { TASKID: selectedTask.id, 'FIELDS[TITLE]': sn };
       if (headerId) params['FIELDS[PARENT_ID]'] = headerId;
       await window.b24.rest('task.checklistitem.add', params);
     }
     setSerialDraft('');
-    showToast(`Добавлено серийных номеров: ${entries.length}`);
+    showToast(`Добавлено серийников: ${entries.length}`);
     openTask(selectedTask);
+  };
+
+  const handleGenerateSerials = async () => {
+    if (!selectedTask) return;
+    const parentTask = selectedTask.parentId && selectedTask.parentId !== '0'
+      ? (projectTasks.find(t => String(t.id) === String(selectedTask.parentId)) || tasks.find(t => String(t.id) === String(selectedTask.parentId)))
+      : null;
+    const inv = extractInvoice6(parentTask?.title || selectedTask.title);
+    if (!inv) {
+      showToast('В названии родительской задачи не найдены 6 цифр номера счёта');
+      return;
+    }
+    const siblingIds = selectedTask.parentId && selectedTask.parentId !== '0'
+      ? projectTasks.filter(t => String(t.parentId) === String(selectedTask.parentId) && String(t.id) !== String(selectedTask.id)).map(t => String(t.id))
+      : [];
+    const existing: string[] = taskChecklist.filter(i => String(i.PARENT_ID) !== '0').map(i => String(i.TITLE || ''));
+    if (siblingIds.length) {
+      const params: Record<string, any> = { halt: '0' };
+      siblingIds.slice(0, 50).forEach(id => { params[`cmd[t_${id}]`] = `task.checklistitem.getlist?TASKID=${id}`; });
+      const bRes = await window.b24.rest('batch', params);
+      const bMap = bRes?.result?.result || {};
+      Object.values(bMap).forEach((arr: any) => {
+        if (Array.isArray(arr)) arr.filter(i => String(i.PARENT_ID) !== '0').forEach(i => existing.push(String(i.TITLE || '')));
+      });
+    }
+    const draftLines = serialDraft.split(/[,;\n]+/).map(s => s.trim()).filter(Boolean);
+    const exp = parseSerialExpectation(String(selectedTask.title || ''));
+    const needed = !exp.isKit && exp.expected ? Math.max(1, exp.expected - existing.filter(x => taskChecklist.some(c => c.TITLE === x)).length - draftLines.length) : 1;
+    const gen = generateSerials(inv, needed, [...existing, ...draftLines]);
+    setSerialDraft([...draftLines, ...gen].join('\n'));
+    showToast(`Сгенерировано ${gen.length} шт. (счёт ${inv})`);
   };
 
   const sendComment = async () => {
     if (!selectedTask || !commentDraft.trim()) return;
+    const parentTask = selectedTask.parentId && selectedTask.parentId !== '0'
+      ? (projectTasks.find(t => String(t.id) === String(selectedTask.parentId)) || tasks.find(t => String(t.id) === String(selectedTask.parentId)))
+      : null;
+    const targetId = showParentComments && parentTask ? parentTask.id : selectedTask.id;
     await window.b24.rest('task.commentitem.add', {
-      TASKID: selectedTask.id,
+      TASKID: targetId,
       'FIELDS[POST_MESSAGE]': commentDraft.trim()
     });
     setCommentDraft('');
+    showToast('Комментарий отправлен');
     openTask(selectedTask);
   };
 
-  const loadProjects = async () => {
-    const res = await window.b24.rest('sonet_group.get', { 'ORDER[ID]': 'DESC' }, 'GET');
-    if (checkSessionError(res)) return;
-    const list = Array.isArray(res?.result) ? res.result : [];
-    setProjects(list);
-    const prod = list.find((p: any) => String(p.NAME || '').toLowerCase().includes('производств')) || list[0];
-    if (prod && !selectedProject) {
-      openProject(prod);
-    }
+  const openProductsForSubtasks = async () => {
+    if (!selectedTask) return;
+    const binds: string[] = Array.isArray(selectedTask.ufCrmTask) ? selectedTask.ufCrmTask : [];
+    const dealBind = binds.find(b => b.startsWith('D_'));
+    if (!dealBind) { showToast('У задачи нет привязанной сделки CRM'); return; }
+    const res = await window.b24.rest('crm.deal.productrows.get', { id: dealBind.slice(2) }, 'GET');
+    const rows = Array.isArray(res?.result) ? res.result : [];
+    const base = stripAssemblyPrefix(String(selectedTask.title || ''));
+    const list = rows.map((r: any) => {
+      const q = Number(r.QUANTITY || 1);
+      const qStr = q % 1 === 0 ? String(q) : q.toFixed(2);
+      const u = String(r.MEASURE_NAME || 'шт.').replace(/\.$/, '');
+      return `${base ? `${base} | ` : ''}${r.PRODUCT_NAME || 'Товар'} - ${qStr}${u}`;
+    });
+    setProductCandidates(list);
+    setSelectedProductIdx(new Set(list.map((_, i) => i)));
+    setShowProductsModal(true);
   };
 
-  const openProject = async (project: any) => {
-    setSelectedProject(project);
-    const [tRes, sRes] = await Promise.all([
-      window.b24.rest('tasks.task.list', {
-        'filter[GROUP_ID]': project.ID,
-        'order[ID]': 'desc',
-        'select[]': ['ID', 'TITLE', 'DESCRIPTION', 'STATUS', 'DEADLINE', 'STAGE_ID', 'PARENT_ID', 'GROUP_ID']
-      }, 'GET'),
-      window.b24.rest('task.stages.get', { entityId: project.ID })
-    ]);
-    setProjectTasks(tRes?.result?.tasks || []);
-    const stagesObj = sRes?.result || {};
-    setProjectStages(Object.values(stagesObj).sort((a: any, b: any) => Number(a.SORT || 0) - Number(b.SORT || 0)));
-  };
-
-  const moveStage = async (taskId: string, stageId: string, title: string) => {
-    await window.b24.rest('task.stages.movetask', { id: taskId, stageId });
-    showToast(`Переведено в «${title}»`);
-    if (selectedProject) openProject(selectedProject);
-  };
-
-  const completeAsCoordinator = async (task: any) => {
-    const doneStage = projectStages.find((s: any) => String(s.TITLE || '').toLowerCase().includes('сделан'));
-    if (doneStage) {
-      await window.b24.rest('task.stages.movetask', { id: task.id, stageId: doneStage.ID });
-    }
-    await window.b24.rest('tasks.task.complete', { taskId: task.id });
-    if (task.parentId && String(task.parentId) !== '0') {
-      const sibRes = await window.b24.rest('tasks.task.list', {
-        'filter[PARENT_ID]': task.parentId,
-        'select[]': ['ID', 'STATUS']
-      }, 'GET');
-      const siblings = sibRes?.result?.tasks || [];
-      if (siblings.length > 0 && siblings.every((s: any) => String(s.status) === '5')) {
-        await window.b24.rest('tasks.task.complete', { taskId: task.parentId });
-        showToast(`Все подзадачи готовы — задача #${task.parentId} завершена!`);
-      } else {
-        showToast('Переведено в «Сделаны» и завершено');
+  const createSubtasksFromProducts = async (targetStageId: string | null) => {
+    if (!selectedTask) return;
+    const chosen = productCandidates.filter((_, i) => selectedProductIdx.has(i));
+    if (!chosen.length) return;
+    const gid = selectedTask.groupId && selectedTask.groupId !== '0' ? selectedTask.groupId : undefined;
+    for (const title of chosen) {
+      const params: Record<string, any> = {
+        'fields[TITLE]': title,
+        'fields[PARENT_ID]': selectedTask.id,
+        'fields[RESPONSIBLE_ID]': session?.userId || undefined
+      };
+      if (gid) params['fields[GROUP_ID]'] = gid;
+      if (selectedTask.deadline) params['fields[DEADLINE]'] = selectedTask.deadline;
+      if (targetStageId) params['fields[STAGE_ID]'] = targetStageId;
+      const addRes = await window.b24.rest('tasks.task.add', params);
+      const newId = addRes?.result?.task?.id;
+      if (targetStageId && newId) {
+        await window.b24.rest('task.stages.movetask', { id: newId, stageId: targetStageId });
       }
     }
+    // Auto-move parent "Сборка..." task to "Производство"
+    if (gid && String(selectedTask.title || '').toLowerCase().includes('сборка')) {
+      const stages = stagesCache[String(gid)] || [];
+      const prodSt = stages.find(s => String(s.TITLE || '').trim().toLowerCase() === 'производство')
+        || stages.find(s => {
+          const t = String(s.TITLE || '').toLowerCase();
+          return t.includes('производство') && !t.includes('отчет') && !t.includes('отчёт') && !t.includes('1с') && !t.includes('1c');
+        });
+      if (prodSt) {
+        await window.b24.rest('task.stages.movetask', { id: selectedTask.id, stageId: prodSt.ID });
+      }
+    }
+    setShowProductsModal(false);
+    showToast(`Создано подзадач: ${chosen.length}`);
+    loadTasks();
     if (selectedProject) openProject(selectedProject);
   };
 
-  const loadCrm = async (tab: CrmTab = crmTab, catId: string = selectedCategoryId) => {
+  // ---- CRM & REPORTS ----
+
+  const loadCrm = async (tab: CrmTab = crmTab, catId = selectedCategoryId) => {
     setLoading(true);
     if (tab === 'deals') {
       const [cRes, stRes, dRes] = await Promise.all([
-        window.b24.rest('crm.dealcategory.list', { 'order[SORT]': 'ASC' }, 'GET'),
+        window.b24.rest('crm.dealcategory.list', {}, 'GET'),
         window.b24.rest('crm.status.list', { 'filter[ENTITY_ID]': catId === '0' ? 'DEAL_STAGE' : `DEAL_STAGE_${catId}` }, 'GET'),
         window.b24.rest('crm.deal.list', {
-          'order[ID]': 'DESC',
           'filter[CATEGORY_ID]': catId,
-          'select[]': ['ID', 'TITLE', 'STAGE_ID', 'OPPORTUNITY', 'CURRENCY_ID', 'CLOSEDATE']
+          'order[ID]': 'DESC',
+          'select[]': ['ID', 'TITLE', 'STAGE_ID', 'OPPORTUNITY', 'CURRENCY_ID', 'COMPANY_ID', 'CONTACT_ID', 'DATE_CREATE', 'CLOSEDATE', 'CATEGORY_ID']
         }, 'GET')
       ]);
-      const cats = Array.isArray(cRes?.result) ? cRes.result : [];
-      setDealCategories(cats.some((c: any) => String(c.ID) === '0') ? cats : [{ ID: '0', NAME: 'Общая воронка' }, ...cats]);
+      setDealCategories([{ ID: '0', NAME: 'Основная воронка' }, ...(Array.isArray(cRes?.result) ? cRes.result : [])]);
       setDealStages(Array.isArray(stRes?.result) ? stRes.result : []);
       setDeals(Array.isArray(dRes?.result) ? dRes.result : []);
     } else if (tab === 'leads') {
@@ -305,50 +595,295 @@ export default function App() {
       const res = await window.b24.rest('crm.company.list', { 'order[ID]': 'DESC' }, 'GET');
       setCompanies(Array.isArray(res?.result) ? res.result : []);
     } else if (tab === 'activities') {
-      const res = await window.b24.rest('crm.activity.list', { 'order[DEADLINE]': 'DESC' }, 'GET');
+      const res = await window.b24.rest('crm.activity.list', { 'order[ID]': 'DESC' }, 'GET');
       setActivities(Array.isArray(res?.result) ? res.result : []);
     }
     setLoading(false);
   };
 
-  const loadNotifications = async () => {
-    const res = await window.b24.rest('im.notify.get', { LIMIT: 50 });
-    setNotifications(res?.result?.notifications || []);
+  const openDealModal = async (deal: any) => {
+    setSelectedDeal(deal);
+    const [pRes, tRes] = await Promise.all([
+      window.b24.rest('crm.deal.productrows.get', { id: deal.ID }, 'GET'),
+      window.b24.rest('crm.timeline.comment.list', {
+        'filter[ENTITY_ID]': deal.ID,
+        'filter[ENTITY_TYPE]': 'deal',
+        'order[ID]': 'DESC',
+        'select[]': ['ID', 'CREATED', 'COMMENT', 'FILES']
+      }, 'GET')
+    ]);
+    setSelectedDealProducts(Array.isArray(pRes?.result) ? pRes.result : []);
+    setSelectedDealComments(Array.isArray(tRes?.result) ? tRes.result : []);
   };
+
+  const loadReports = async () => {
+    setReportLoading(true);
+    const [dRes, compRes, contRes] = await Promise.all([
+      window.b24.rest('crm.deal.list', {
+        'filter[CATEGORY_ID]': '0',
+        'order[ID]': 'DESC',
+        'select[]': ['ID', 'TITLE', 'STAGE_ID', 'OPPORTUNITY', 'COMPANY_ID', 'CONTACT_ID', 'DATE_CREATE', 'CLOSEDATE', 'CATEGORY_ID']
+      }, 'GET'),
+      window.b24.rest('crm.company.list', { 'select[]': ['ID', 'TITLE'] }, 'GET'),
+      window.b24.rest('crm.contact.list', { 'select[]': ['ID', 'NAME', 'LAST_NAME'] }, 'GET')
+    ]);
+    const list = Array.isArray(dRes?.result) ? dRes.result : [];
+    setReportDeals(list);
+    if (Array.isArray(compRes?.result)) setCompanies(compRes.result);
+    if (Array.isArray(contRes?.result)) setContacts(contRes.result);
+
+    const pMap: Record<string, any[]> = {};
+    for (let i = 0; i < list.length; i += 50) {
+      const chunk = list.slice(i, i + 50);
+      const params: Record<string, any> = { halt: '0' };
+      chunk.forEach((d: any) => { params[`cmd[p_${d.ID}]`] = `crm.deal.productrows.get?id=${d.ID}`; });
+      const bRes = await window.b24.rest('batch', params);
+      const br = bRes?.result?.result || {};
+      chunk.forEach((d: any) => { pMap[String(d.ID)] = Array.isArray(br[`p_${d.ID}`]) ? br[`p_${d.ID}`] : []; });
+    }
+    setReportProducts(pMap);
+    setReportLoading(false);
+  };
+
+  // ---- QC / DISK ----
+
+  const ensureQcRoot = async () => {
+    if (qcRoot) return qcRoot;
+    const sRes = await window.b24.rest('disk.storage.getlist', {});
+    const storages = Array.isArray(sRes?.result) ? sRes.result : [];
+    const chosen = storages.find((s: any) => s.ENTITY_TYPE === 'common')
+      || storages.find((s: any) => s.ENTITY_TYPE === 'user' && String(s.ENTITY_ID) === String(session?.userId))
+      || storages[0];
+    if (!chosen) return null;
+    const cRes = await window.b24.rest('disk.storage.getchildren', { id: chosen.ID });
+    const existing = (Array.isArray(cRes?.result) ? cRes.result : []).find((f: any) => f.TYPE === 'folder' && String(f.NAME).toLowerCase() === 'отк');
+    if (existing) { setQcRoot(existing); return existing; }
+    const addRes = await window.b24.rest('disk.storage.addfolder', { id: chosen.ID, 'data[NAME]': 'ОТК' });
+    if (addRes?.result) { setQcRoot(addRes.result); return addRes.result; }
+    return null;
+  };
+
+  const loadQcFolder = async (stack: any[]) => {
+    setLoading(true);
+    const root = await ensureQcRoot();
+    if (!root) { setLoading(false); return; }
+    const target = stack.length ? stack[stack.length - 1] : root;
+    const res = await window.b24.rest('disk.folder.getchildren', { id: target.ID });
+    const items = Array.isArray(res?.result) ? res.result : [];
+    setQcStack(stack);
+    setQcFolders(items.filter((i: any) => i.TYPE === 'folder'));
+    setQcFiles(items.filter((i: any) => i.TYPE === 'file'));
+    setLoading(false);
+  };
+
+  const ensureSubfolder = async (parentId: string, name: string) => {
+    const safe = sanitizeDiskName(name, 'Без_названия');
+    const cRes = await window.b24.rest('disk.folder.getchildren', { id: parentId });
+    const ex = (Array.isArray(cRes?.result) ? cRes.result : []).find((i: any) => i.TYPE === 'folder' && String(i.NAME).toLowerCase() === safe.toLowerCase());
+    if (ex) return ex;
+    const addRes = await window.b24.rest('disk.folder.addsubfolder', { id: parentId, 'data[NAME]': safe });
+    return addRes?.result;
+  };
+
+  const uploadQcFiles = async () => {
+    if (!qcUploadParent.trim() || !qcUploadSerial.trim() || !qcPhotoGeneral.length || !qcPhotoKit.length) return;
+    setQcUploading(true);
+    try {
+      const root = await ensureQcRoot();
+      if (!root) throw new Error('Не найден диск Битрикс24');
+      const pFolder = await ensureSubfolder(root.ID, stripAssemblyPrefix(qcUploadParent));
+      const prodFolder = qcUploadProduct.trim() ? await ensureSubfolder(pFolder.ID, qcUploadProduct.trim()) : null;
+      const snFolder = await ensureSubfolder((prodFolder || pFolder).ID, qcUploadSerial.trim());
+
+      const all: { label: string; file: File }[] = [
+        ...qcPhotoGeneral.map(file => ({ label: 'Общий_вид', file })),
+        ...qcPhotoKit.map(file => ({ label: 'Комплектация', file })),
+        ...qcPhotoLabel.map(file => ({ label: 'Шильдик', file })),
+        ...qcPhotoPack.map(file => ({ label: 'Упаковка', file }))
+      ];
+      const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+      for (let i = 0; i < all.length; i++) {
+        const entry = all[i];
+        const fileName = `${entry.label}_${ts}_${i + 1}.jpg`;
+        const init = await window.b24.rest('disk.folder.uploadfile', { id: snFolder.ID, 'data[NAME]': fileName, generateUniqueName: 'true' });
+        const uploadUrl = init?.result?.uploadUrl;
+        const fieldName = init?.result?.field || 'file';
+        if (uploadUrl) {
+          const buf = await entry.file.arrayBuffer();
+          const b64 = btoa(String.fromCharCode(...new Uint8Array(buf)));
+          await window.b24.uploadDiskFile({ uploadUrl, fieldName, fileName, base64Data: b64, mimeType: entry.file.type || 'image/jpeg' });
+        }
+      }
+      setShowQcUploadModal(false);
+      setQcPhotoGeneral([]); setQcPhotoKit([]); setQcPhotoLabel([]); setQcPhotoPack([]);
+      showToast(`Загружено ${all.length} фото ОТК`);
+      loadQcFolder(qcStack);
+    } catch (err: any) {
+      showToast(err?.message || 'Ошибка загрузки');
+    } finally {
+      setQcUploading(false);
+    }
+  };
+
+  // ---- NOTIFICATIONS ----
+
+  const loadNotifications = async (withDesktopPush: boolean) => {
+    const res = await window.b24.rest('im.notify.get', { LIMIT: 50 });
+    if (checkSessionError(res)) return;
+    const list: any[] = res?.result?.notifications || [];
+    setNotifications(list);
+    setUnreadCount(Number(res?.result?.total_unread_count || 0));
+
+    const maxId = list.reduce((m, n) => Math.max(m, Number(n.id || 0)), 0);
+    if (lastNotifyIdRef.current === 0) {
+      lastNotifyIdRef.current = maxId;
+      localStorage.setItem('b24_last_notify_id', String(maxId));
+      return;
+    }
+    if (withDesktopPush && desktopNotify) {
+      const fresh = list.filter(n => isNotificationUnread(n) && Number(n.id || 0) > lastNotifyIdRef.current);
+      fresh.slice(-3).forEach(n => {
+        window.b24.notify(cleanText(n.title) || 'Битрикс24', cleanText(n.text) || 'Новое уведомление');
+      });
+    }
+    if (maxId > lastNotifyIdRef.current) {
+      lastNotifyIdRef.current = maxId;
+      localStorage.setItem('b24_last_notify_id', String(maxId));
+    }
+  };
+
+  // ---- MEMOIZED VIEWS ----
+
+  const projectNamesById = useMemo(() => Object.fromEntries(projects.map(p => [String(p.ID), String(p.NAME || '')])), [projects]);
 
   const visibleTasks = useMemo(() => {
     return tasks.filter(t => {
-      if (hideCompleted && String(t.status) === '5') return false;
-      if (!taskSearch.trim()) return true;
-      const q = taskSearch.toLowerCase();
-      return String(t.title || '').toLowerCase().includes(q) || String(t.id).includes(q);
+      if (hideCompleted && taskStatusFilter !== '5' && String(t.status) === '5') return false;
+      if (taskStatusFilter !== 'all' && String(t.status) !== taskStatusFilter) return false;
+      if (taskSearch.trim()) {
+        const q = taskSearch.toLowerCase();
+        const pName = (projectNamesById[String(t.groupId)] || '').toLowerCase();
+        const sName = (stagesCache[String(t.groupId)]?.find(s => String(s.ID) === String(t.stageId))?.TITLE || '').toLowerCase();
+        return String(t.title || '').toLowerCase().includes(q) || String(t.id).includes(q) || pName.includes(q) || sName.includes(q);
+      }
+      return true;
     });
-  }, [tasks, hideCompleted, taskSearch]);
+  }, [tasks, hideCompleted, taskStatusFilter, taskSearch, projectNamesById, stagesCache]);
 
-  const assemblerStage = projectStages.find((s: any) => String(s.TITLE || '').toLowerCase().includes('горбатов'));
-  const stage1c = projectStages.find((s: any) => {
-    const t = String(s.TITLE || '').toLowerCase();
-    return t.includes('отчет') || t.includes('отчёт') || t.includes('1с') || t.includes('1c');
-  });
+  const prodTasks = useMemo(() => {
+    const t1c = projectStages.find(s => /отчет|отчёт|1с|1c/i.test(String(s.TITLE || '')));
+    const tAsm = projectStages.find(s => /горбатов/i.test(String(s.TITLE || '')));
+    return projectTasks
+      .filter(t => t.parentId && String(t.parentId) !== '0')
+      .filter(t => {
+        if (prodMode === 'all') return true;
+        if (prodMode === 'coordinator') return String(t.status) !== '5' && (!t1c || String(t.stageId) === String(t1c.ID));
+        return String(t.status) !== '5' && (!tAsm || String(t.stageId) === String(tAsm.ID));
+      })
+      .sort((a, b) => String(a.deadline || '9999').localeCompare(String(b.deadline || '9999')));
+  }, [projectTasks, projectStages, prodMode]);
 
-  const prodSubtasks = useMemo(() => {
-    return projectTasks.filter(t => {
-      if (!t.parentId || String(t.parentId) === '0') return false;
-      if (prodMode === 'all') return true;
-      if (String(t.status) === '5') return false;
-      if (prodMode === 'coordinator') return !stage1c || String(t.stageId) === String(stage1c.ID);
-      return !assemblerStage || String(t.stageId) === String(assemblerStage.ID);
+  const storeTasks = useMemo(() => {
+    const kw = storeMode === 'receive' ? 'получ' : 'отгруз';
+    return tasks.filter(t => {
+      if (!String(t.title || '').toLowerCase().includes(kw)) return false;
+      if (!storeShowAll && String(t.status) === '5') return false;
+      if (storeSearch.trim()) {
+        const q = storeSearch.toLowerCase();
+        return String(t.title || '').toLowerCase().includes(q) || String(t.id).includes(q);
+      }
+      return true;
     });
-  }, [projectTasks, prodMode, assemblerStage, stage1c]);
+  }, [tasks, storeMode, storeShowAll, storeSearch]);
 
+  const scopedReportDeals = useMemo(() => {
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    let from: Date | null = null;
+    let to: Date | null = null;
+    if (reportPeriod === 'today') { from = today; to = today; }
+    else if (reportPeriod === '7d') { from = new Date(today.getTime() - 6 * 86400000); to = today; }
+    else if (reportPeriod === '30d') { from = new Date(today.getTime() - 29 * 86400000); to = today; }
+    else if (reportPeriod === 'month') { from = new Date(today.getFullYear(), today.getMonth(), 1); to = today; }
+    else if (reportPeriod === 'prev_month') {
+      from = new Date(today.getFullYear(), today.getMonth() - 1, 1);
+      to = new Date(today.getFullYear(), today.getMonth(), 0);
+    } else if (reportPeriod === 'year') { from = new Date(today.getFullYear(), 0, 1); to = today; }
+    else if (reportPeriod === 'custom') {
+      from = reportFrom ? new Date(`${reportFrom}T00:00:00`) : null;
+      to = reportTo ? new Date(`${reportTo}T23:59:59`) : null;
+    }
+    return reportDeals.filter(d => {
+      const cat = String(d.CATEGORY_ID ?? '0').trim();
+      if (cat && cat !== '0') return false;
+      if (reportOnlyWon) {
+        const st = String(d.STAGE_ID || '').toUpperCase();
+        if (st !== 'WON' && !st.endsWith(':WON')) return false;
+      }
+      if (!from && !to) return true;
+      const raw = reportOnlyWon ? (d.CLOSEDATE || d.DATE_CREATE) : (d.DATE_CREATE || d.CLOSEDATE);
+      if (!raw) return false;
+      const dd = new Date(`${String(raw).split('T')[0]}T00:00:00`);
+      if (from && dd < from) return false;
+      if (to && dd > to) return false;
+      return true;
+    });
+  }, [reportDeals, reportOnlyWon, reportPeriod, reportFrom, reportTo]);
+
+  const reportProductRows = useMemo(() => {
+    const map = new Map<string, { name: string; unit: string; qty: number; rev: number; deals: Set<string>; prices: number[] }>();
+    scopedReportDeals.forEach(d => {
+      (reportProducts[String(d.ID)] || []).forEach((r: any) => {
+        const name = String(r.PRODUCT_NAME || 'Товар').trim();
+        const k = name.toLowerCase();
+        const qty = Number(r.QUANTITY || 0);
+        const price = Number(r.PRICE || 0);
+        const prev = map.get(k) || { name, unit: r.MEASURE_NAME || 'шт.', qty: 0, rev: 0, deals: new Set<string>(), prices: [] };
+        prev.qty += qty; prev.rev += qty * price; prev.deals.add(String(d.ID));
+        if (price > 0) prev.prices.push(price);
+        map.set(k, prev);
+      });
+    });
+    const arr = Array.from(map.values()).filter(x => !reportSearch || x.name.toLowerCase().includes(reportSearch.toLowerCase()));
+    if (reportSort === 'qty') arr.sort((a, b) => b.qty - a.qty);
+    else if (reportSort === 'freq') arr.sort((a, b) => b.deals.size - a.deals.size);
+    else arr.sort((a, b) => b.rev - a.rev);
+    return arr;
+  }, [scopedReportDeals, reportProducts, reportSearch, reportSort]);
+
+  const reportCpRows = useMemo(() => {
+    const compMap = Object.fromEntries(companies.map(c => [String(c.ID), String(c.TITLE || '')]));
+    const contMap = Object.fromEntries(contacts.map(c => [String(c.ID), `${c.NAME || ''} ${c.LAST_NAME || ''}`.trim()]));
+    const map = new Map<string, { name: string; deals: number; rev: number; positions: number }>();
+    scopedReportDeals.forEach(d => {
+      const cid = String(d.COMPANY_ID || '0');
+      const pid = String(d.CONTACT_ID || '0');
+      const key = cid !== '0' ? `CO_${cid}` : pid !== '0' ? `C_${pid}` : 'NONE';
+      const name = cid !== '0' ? (compMap[cid] || `Компания #${cid}`) : pid !== '0' ? (contMap[pid] || `Контакт #${pid}`) : 'Без контрагента';
+      const prev = map.get(key) || { name, deals: 0, rev: 0, positions: 0 };
+      prev.deals += 1;
+      prev.rev += Number(d.OPPORTUNITY || 0);
+      prev.positions += (reportProducts[String(d.ID)] || []).length;
+      map.set(key, prev);
+    });
+    const arr = Array.from(map.values()).filter(x => !reportSearch || x.name.toLowerCase().includes(reportSearch.toLowerCase()));
+    if (reportSort === 'qty') arr.sort((a, b) => b.deals - a.deals);
+    else if (reportSort === 'freq') arr.sort((a, b) => b.positions - a.positions);
+    else arr.sort((a, b) => b.rev - a.rev);
+    return arr;
+  }, [scopedReportDeals, reportProducts, companies, contacts, reportSearch, reportSort]);
+
+  // ---- LOGIN SCREEN ----
   if (!session) {
     return (
       <div className="app-shell" style={{ alignItems: 'center', justifyContent: 'center' }}>
-        <form onSubmit={handleLogin} className="card col" style={{ width: 420, maxWidth: '92vw', padding: 28 }}>
-          <span className="pill">Битрикс24 Desktop</span>
-          <h1 style={{ fontSize: 26, marginTop: 4 }}>Рабочее пространство</h1>
-          <p className="muted">Вход без прав администратора через браузерную сессию</p>
-          {authError && <div className="pill red" style={{ borderRadius: 10, padding: 8 }}>{authError}</div>}
+        <form className="card col" style={{ width: 400, gap: 14 }} onSubmit={handleLogin}>
+          <div className="row" style={{ gap: 10 }}>
+            <div className="brand-badge" style={{ width: 38, height: 38, fontSize: 16 }}>Б24</div>
+            <div>
+              <h2 style={{ fontSize: 20 }}>Битрикс24 Desktop</h2>
+              <p className="muted">v2.0 · Задачи, Сборщик, Кладовщик, ОТК, CRM</p>
+            </div>
+          </div>
           <input
             className="input"
             placeholder="company.bitrix24.ru"
@@ -356,344 +891,644 @@ export default function App() {
             onChange={e => setDomainInput(e.target.value)}
             required
           />
-          <button type="submit" className="btn primary" style={{ justifyContent: 'center', padding: 11 }} disabled={loading}>
-            {loading ? 'Открытие окна входа…' : 'Продолжить'}
+          {authError && <div className="pill red" style={{ maxWidth: '100%' }}>{authError}</div>}
+          <button className="btn primary" type="submit" disabled={loading} style={{ justifyContent: 'center', padding: 11 }}>
+            {loading ? 'Открытие окна входа…' : 'Войти через браузер Битрикс24'}
           </button>
         </form>
       </div>
     );
   }
 
-  const navItems: { id: Section; label: string; icon: React.ReactNode }[] = [
-    { id: 'tasks', label: 'Задачи', icon: <CheckCircle2 size={18} /> },
-    { id: 'projects', label: 'Проекты', icon: <FolderKanban size={18} /> },
-    { id: 'production', label: 'Сборщик', icon: <Wrench size={18} /> },
-    { id: 'crm', label: 'CRM', icon: <Briefcase size={18} /> },
-    { id: 'notifications', label: 'Уведомления', icon: <Bell size={18} /> },
-    { id: 'settings', label: 'Настройки', icon: <Settings size={18} /> }
+  const navItems: { id: Section; label: string; icon: React.ReactNode; badge?: number; alert?: boolean }[] = [
+    { id: 'tasks', label: 'Задачи', icon: <CheckCircle2 size={17} />, badge: tasks.filter(t => String(t.status) !== '5').length },
+    { id: 'projects', label: 'Проекты', icon: <FolderKanban size={17} />, badge: projects.length },
+    { id: 'production', label: 'Сборщик', icon: <Wrench size={17} /> },
+    { id: 'storekeeper', label: 'Кладовщик', icon: <Truck size={17} /> },
+    { id: 'qc', label: 'Фото ОТК', icon: <Camera size={17} /> },
+    { id: 'crm', label: 'CRM', icon: <Briefcase size={17} /> },
+    { id: 'reports', label: 'Отчёты', icon: <BarChart3 size={17} /> },
+    { id: 'notifications', label: 'Уведомления', icon: <Bell size={17} />, badge: unreadCount || undefined, alert: unreadCount > 0 },
+    { id: 'settings', label: 'Настройки', icon: <Settings size={17} /> }
   ];
 
-  const onNavClick = (id: Section) => {
+  const onNav = (id: Section) => {
     setSection(id);
-    if (id === 'crm') loadCrm(crmTab);
-    if (id === 'notifications') loadNotifications();
+    if (id === 'crm' && deals.length === 0) loadCrm('deals', selectedCategoryId);
+    if (id === 'reports' && reportDeals.length === 0) loadReports();
+    if (id === 'qc' && qcFolders.length === 0 && qcFiles.length === 0) loadQcFolder([]);
+    if (id === 'notifications') loadNotifications(false);
+  };
+
+  const renderTaskDetailPanel = (modeHint?: 'receive' | 'ship') => {
+    if (!selectedTask) return null;
+    const exp = parseSerialExpectation(String(selectedTask.title || ''));
+    const serialItems = taskChecklist.filter(i => String(i.PARENT_ID) !== '0');
+    const parentTask = selectedTask.parentId && selectedTask.parentId !== '0'
+      ? (projectTasks.find(t => String(t.id) === String(selectedTask.parentId)) || tasks.find(t => String(t.id) === String(selectedTask.parentId)))
+      : null;
+    const poaHits = taskCrmTimeline.filter(c => isPowerOfAttorneyText(c.COMMENT));
+    const poaFileHits = taskCrmFiles.filter(f => isPowerOfAttorneyText(f.name));
+    const hasPoa = poaHits.length > 0 || poaFileHits.length > 0;
+    const stList = stagesCache[String(selectedTask.groupId)] || projectStages;
+    const curStage = stList.find(s => String(s.ID) === String(selectedTask.stageId));
+
+    return (
+      <div className="card col" style={{ maxHeight: '82vh', overflowY: 'auto' }}>
+        <div className="row between wrap">
+          <div className="row">
+            <span className="pill">#{selectedTask.id}</span>
+            {curStage && <span className="pill" style={getStageTone(curStage.COLOR)}>{curStage.TITLE}</span>}
+          </div>
+          <div className="row">
+            {modeHint === 'receive' && (
+              <button className="btn success sm" onClick={() => runTaskAction(selectedTask.id, 'complete', 'Отмечено «Получено»')}>Получено</button>
+            )}
+            {modeHint === 'ship' && (
+              <button className="btn success sm" onClick={() => runTaskAction(selectedTask.id, 'complete', 'Отмечено «Отгружено»')}>Отгружено</button>
+            )}
+            {!modeHint && String(selectedTask.status) !== '5' && (
+              <button className="btn success sm" onClick={() => runTaskAction(selectedTask.id, 'complete', 'Задача завершена')}>Завершить</button>
+            )}
+            <button className="btn sm" onClick={() => setSelectedTask(null)}>Закрыть</button>
+          </div>
+        </div>
+
+        <h3 style={{ fontSize: 16 }}>{selectedTask.title}</h3>
+        {selectedTask.description && <p className="muted" style={{ whiteSpace: 'pre-wrap' }}>{cleanText(selectedTask.description)}</p>}
+
+        {/* Quick actions for tasks */}
+        {!modeHint && (
+          <div className="row wrap">
+            {String(selectedTask.status) !== '3' && <button className="btn sm" onClick={() => runTaskAction(selectedTask.id, 'start', 'В работе')}>Начать</button>}
+            {String(selectedTask.status) === '3' && <button className="btn sm" onClick={() => runTaskAction(selectedTask.id, 'pause', 'Пауза')}>Пауза</button>}
+            {String(selectedTask.status) === '5' && <button className="btn sm" onClick={() => runTaskAction(selectedTask.id, 'renew', 'Возобновлена')}>Возобновить</button>}
+            {Array.isArray(selectedTask.ufCrmTask) && selectedTask.ufCrmTask.some((b: string) => b.startsWith('D_')) && (
+              <button className="btn sm primary" onClick={openProductsForSubtasks}>Подзадачи из товаров</button>
+            )}
+            <button className="btn sm" onClick={() => {
+              setQcUploadParent(stripAssemblyPrefix(parentTask?.title || selectedTask.title || ''));
+              setQcUploadProduct(parentTask ? extractProductName(selectedTask.title || '') : '');
+              setQcUploadSerial(serialItems[0]?.TITLE?.split('(')[0]?.trim() || '');
+              setShowQcUploadModal(true);
+            }}>
+              <Camera size={13} /> Фото ОТК
+            </button>
+          </div>
+        )}
+
+        {/* Storekeeper Power of Attorney banner */}
+        {modeHint === 'ship' && (
+          <div className={`poa-banner ${hasPoa ? 'ok' : 'warn'}`}>
+            <strong>{hasPoa ? '✓ Доверенность / доверительное письмо найдены' : '⚠ Доверенность в CRM не найдена'}</strong>
+            {poaHits.slice(0, 2).map((c, i) => <span key={i} style={{ fontSize: 12 }}>• {cleanText(c.COMMENT).slice(0, 140)}</span>)}
+            {poaFileHits.slice(0, 2).map((f, i) => <span key={i} style={{ fontSize: 12 }}>Файл: {f.name}</span>)}
+          </div>
+        )}
+
+        {/* CRM Files */}
+        {(modeHint || taskCrmFiles.length > 0) && (
+          <>
+            <div className="divider" />
+            <div className="row"><Paperclip size={14} /><strong style={{ fontSize: 13 }}>Файлы из CRM ({taskCrmFiles.length})</strong> {taskCrmLabel && <span className="muted">· {taskCrmLabel}</span>}</div>
+            {taskCrmFiles.length === 0 ? <span className="muted">Нет приложенных файлов</span> : (
+              <div className="col" style={{ gap: 6 }}>
+                {taskCrmFiles.map(f => (
+                  <button key={f.id + f.name} className="btn sm" style={{ justifyContent: 'space-between' }} onClick={() => window.b24.openExternal(f.url)}>
+                    <span>{f.name}</span><span className="muted">Открыть</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+
+        {/* Serial Numbers (for production / tasks) */}
+        <div className="divider" />
+        <div className="row between">
+          <strong style={{ fontSize: 13 }}>Серийные номера ({serialItems.length})</strong>
+          {exp.isKit ? (
+            <span className={`pill ${serialItems.length ? 'green' : 'amber'}`}>Комплект: {serialItems.length} S/N</span>
+          ) : exp.expected ? (
+            <span className={`pill ${serialItems.length === exp.expected ? 'green' : serialItems.length < exp.expected ? 'red' : 'amber'}`}>
+              {serialItems.length} / {exp.expected}
+            </span>
+          ) : null}
+        </div>
+        {exp.isKit && (
+          <input className="input" placeholder="Номенклатура (например: ИБП, АКБ, Байпас)" value={kitNomenclature} onChange={e => setKitNomenclature(e.target.value)} />
+        )}
+        <textarea className="textarea" rows={2} placeholder="Введите серийные номера (по одному на строку)..." value={serialDraft} onChange={e => setSerialDraft(e.target.value)} />
+        <div className="row wrap">
+          <button className="btn primary sm" onClick={addSerials} disabled={!serialDraft.trim()}>Добавить серийники</button>
+          <button className="btn sm" onClick={handleGenerateSerials}><Sparkles size={13} /> Сгенерировать S/N</button>
+        </div>
+
+        {/* Checklist */}
+        {taskChecklist.filter(i => String(i.PARENT_ID) !== '0').map(item => {
+          const done = String(item.IS_COMPLETE).toUpperCase() === 'Y';
+          return (
+            <label key={item.ID} className="row" style={{ cursor: 'pointer', fontSize: 13 }}>
+              <input type="checkbox" checked={done} onChange={() => toggleChecklist(item)} />
+              <span style={{ textDecoration: done ? 'line-through' : 'none', opacity: done ? 0.65 : 1 }}>{item.TITLE}</span>
+            </label>
+          );
+        })}
+        <div className="row">
+          <input className="input" placeholder="Новый пункт чек-листа..." value={checklistDraft} onChange={e => setChecklistDraft(e.target.value)} />
+          <button className="btn sm" onClick={() => addChecklistItem(selectedTask.id, checklistDraft)} disabled={!checklistDraft.trim()}>+</button>
+        </div>
+
+        {/* Comments */}
+        <div className="divider" />
+        <div className="row">
+          <button className={`chip ${!showParentComments ? 'active' : ''}`} onClick={() => setShowParentComments(false)}>Комм. ({taskComments.length})</button>
+          {parentTask && (
+            <button className={`chip ${showParentComments ? 'active' : ''}`} onClick={() => setShowParentComments(true)}>Родитель ({parentComments.length})</button>
+          )}
+        </div>
+        <div className="row">
+          <input className="input" placeholder="Комментарий (проблемы, доп. материалы...)" value={commentDraft} onChange={e => setCommentDraft(e.target.value)} onKeyDown={e => e.key === 'Enter' && sendComment()} />
+          <button className="btn primary sm" onClick={sendComment} disabled={!commentDraft.trim()}><Send size={13} /></button>
+        </div>
+        <div className="col" style={{ gap: 6 }}>
+          {(showParentComments ? parentComments : taskComments).map((c: any) => (
+            <div key={c.ID} style={{ background: 'var(--surface-muted)', padding: '8px 10px', borderRadius: 10 }}>
+              <div className="row between"><strong style={{ fontSize: 11.5 }}>{c.AUTHOR_NAME || 'Пользователь'}</strong><span className="muted">{fmtDate(c.POST_DATE)}</span></div>
+              <div style={{ fontSize: 12.5, whiteSpace: 'pre-wrap', marginTop: 3 }}>{cleanText(c.POST_MESSAGE)}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
   };
 
   return (
     <div className={`app-shell ${layout === 'top_hub' ? 'layout-top' : ''}`}>
       {layout === 'side_rail' && (
         <aside className="sidebar">
-          <div className="brand">
-            <span className="pill">B24</span>
-            <span>{session.portalDomain.split('.')[0]}</span>
-          </div>
+          <div className="brand"><div className="brand-badge">Б24</div> Битрикс24</div>
           {navItems.map(n => (
-            <button
-              key={n.id}
-              className={`nav-btn ${section === n.id ? 'active' : ''}`}
-              onClick={() => onNavClick(n.id)}
-            >
-              {n.icon}
-              {n.label}
+            <button key={n.id} className={`nav-btn ${section === n.id ? 'active' : ''}`} onClick={() => onNav(n.id)}>
+              {n.icon} <span>{n.label}</span>
+              {n.badge ? <span className={`nav-count ${n.alert ? 'alert' : ''}`}>{n.badge}</span> : null}
             </button>
           ))}
+          <div style={{ flex: 1 }} />
+          <div className="muted" style={{ padding: '4px 10px' }}>{session.portalDomain}</div>
+          <button className="nav-btn" onClick={() => window.b24.logout().then(() => setSession(null))}>
+            <LogOut size={16} /> Выйти
+          </button>
         </aside>
       )}
 
       {layout === 'top_hub' && (
         <header className="topbar">
-          <span className="pill">B24</span>
+          <div className="brand" style={{ padding: 0, marginRight: 10 }}><div className="brand-badge">Б24</div></div>
           {navItems.map(n => (
-            <button
-              key={n.id}
-              className={`chip ${section === n.id ? 'active' : ''}`}
-              onClick={() => onNavClick(n.id)}
-            >
-              {n.label}
+            <button key={n.id} className={`chip ${section === n.id ? 'active' : ''}`} onClick={() => onNav(n.id)}>
+              {n.label}{n.badge ? ` (${n.badge})` : ''}
             </button>
           ))}
         </header>
       )}
 
       <main className={`main-area ${layout === 'classic_dock' ? 'with-dock' : ''}`}>
-        {toast && (
-          <div className="card" style={{ position: 'fixed', top: 18, right: 20, zIndex: 200, borderColor: 'var(--primary)' }}>
-            {toast}
-          </div>
-        )}
-
+        {/* ---- TASKS ---- */}
         {section === 'tasks' && (
-          <div className="col" style={{ gap: 14 }}>
-            <div className="row between">
+          <div className="col" style={{ gap: 12 }}>
+            <div className="row between wrap">
               <h2>Задачи ({visibleTasks.length})</h2>
               <div className="row">
+                <button className="btn primary" onClick={() => setShowCreateTask(true)}><Plus size={15} /> Новая</button>
+                <button className="btn" onClick={loadTasks} disabled={loading}><RefreshCw size={15} /></button>
+              </div>
+            </div>
+            <div className="row wrap">
+              <input className="input" style={{ maxWidth: 320 }} placeholder="Поиск по задаче, #ID, проекту, стадии..." value={taskSearch} onChange={e => setTaskSearch(e.target.value)} />
+              {([['all', 'Все'], ['3', 'В работе'], ['2', 'Ожидают'], ['5', 'Завершены']] as const).map(([id, lbl]) => (
+                <button key={id} className={`chip ${taskStatusFilter === id ? 'active' : ''}`} onClick={() => setTaskStatusFilter(id)}>{lbl}</button>
+              ))}
+              {taskStatusFilter !== '5' && (
                 <button className={`chip ${hideCompleted ? 'active' : ''}`} onClick={() => setHideCompleted(!hideCompleted)}>
                   {hideCompleted ? 'Без завершённых' : 'С завершёнными'}
                 </button>
-                <button className="btn" onClick={loadTasks}><RefreshCw size={15} /> Обновить</button>
-              </div>
+              )}
             </div>
-            <input className="input" placeholder="Поиск задач по названию или #ID…" value={taskSearch} onChange={e => setTaskSearch(e.target.value)} />
             <div className={selectedTask ? 'split' : 'grid-cards'}>
               <div className="col">
-                {visibleTasks.map(t => (
-                  <div key={t.id} className="card clickable col" onClick={() => openTask(t)}>
-                    <div className="row between">
-                      <span className={`pill ${String(t.status) === '5' ? 'green' : ''}`}>{STATUS_LABELS[String(t.status)] || 'В работе'}</span>
-                      <span className="muted">#{t.id}</span>
-                    </div>
-                    <strong>{t.title}</strong>
-                    <span className="muted">Срок: {fmtDate(t.deadline)}</span>
-                  </div>
-                ))}
-              </div>
-              {selectedTask && (
-                <div className="card col" style={{ position: 'sticky', top: 0 }}>
-                  <div className="row between">
-                    <span className="pill">Задача #{selectedTask.id}</span>
-                    <button className="btn danger" onClick={async () => {
-                      await window.b24.rest('tasks.task.delete', { taskId: selectedTask.id });
-                      setSelectedTask(null);
-                      loadTasks();
-                    }}><Trash2 size={14} /></button>
-                  </div>
-                  <h3>{selectedTask.title}</h3>
-                  {selectedTask.description && <p className="muted">{cleanText(selectedTask.description)}</p>}
-                  <div className="row wrap">
-                    <button className="btn primary" onClick={async () => {
-                      await window.b24.rest('tasks.task.complete', { taskId: selectedTask.id });
-                      showToast('Задача завершена');
-                      loadTasks();
-                    }}>Завершить</button>
-                  </div>
-                  <hr style={{ border: 0, borderTop: '1px solid var(--border)' }} />
-                  <strong>Серийные номера / Чек-лист ({taskChecklist.length})</strong>
-                  <div className="row">
-                    <textarea className="textarea" rows={2} placeholder="Вставьте или сканируйте серийные номера…" value={serialDraft} onChange={e => setSerialDraft(e.target.value)} />
-                    <button className="btn primary" onClick={addSerials}><Plus size={15} /></button>
-                  </div>
-                  {taskChecklist.map((item: any) => (
-                    <div key={item.ID} className="row between">
-                      <span style={{ fontSize: 13, fontWeight: String(item.PARENT_ID) === '0' ? 700 : 400 }}>{item.TITLE}</span>
-                      <button className="btn danger" style={{ padding: '4px 8px' }} onClick={async () => {
-                        await window.b24.rest('task.checklistitem.delete', { TASKID: selectedTask.id, ITEMID: item.ID });
-                        openTask(selectedTask);
-                      }}>×</button>
-                    </div>
-                  ))}
-                  <hr style={{ border: 0, borderTop: '1px solid var(--border)' }} />
-                  <strong>Комментарии ({taskComments.length})</strong>
-                  <div className="col" style={{ maxHeight: 200, overflowY: 'auto' }}>
-                    {taskComments.map((c: any) => (
-                      <div key={c.ID} className="card" style={{ padding: 10 }}>
-                        <div className="row between">
-                          <span className="pill">{c.AUTHOR_NAME || `#${c.AUTHOR_ID}`}</span>
-                          <span className="muted">{fmtDate(c.POST_DATE)}</span>
+                {visibleTasks.map(t => {
+                  const pName = projectNamesById[String(t.groupId)];
+                  const st = stagesCache[String(t.groupId)]?.find(s => String(s.ID) === String(t.stageId));
+                  const dl = deadlineCountdown(t.deadline);
+                  return (
+                    <div key={t.id} className={`card clickable col ${selectedTask?.id === t.id ? 'selected' : ''}`} onClick={() => openTask(t)}>
+                      <div className="row between">
+                        <div className="row wrap">
+                          <span className={`pill ${String(t.status) === '5' ? 'green' : ''}`}>{STATUS_LABELS[String(t.status)] || 'Задача'}</span>
+                          {st && <span className="pill" style={getStageTone(st.COLOR)}>{st.TITLE}</span>}
                         </div>
-                        <p style={{ fontSize: 13, marginTop: 4 }}>{cleanText(c.POST_MESSAGE)}</p>
+                        <span className="muted">#{t.id}</span>
                       </div>
-                    ))}
-                  </div>
-                  <div className="row">
-                    <input className="input" placeholder="Написать комментарий…" value={commentDraft} onChange={e => setCommentDraft(e.target.value)} />
-                    <button className="btn primary" onClick={sendComment}>Отправить</button>
-                  </div>
-                </div>
-              )}
+                      <strong style={{ fontSize: 14 }}>{t.title}</strong>
+                      <div className="row between wrap">
+                        {pName ? <span className="muted"><Folder size={12} style={{ verticalAlign: -2 }} /> {pName}</span> : <span />}
+                        <div className="row">
+                          {t.deadline && <span className="muted">{fmtDate(t.deadline)}</span>}
+                          {dl && String(t.status) !== '5' && <span className={`pill ${dl.tone}`}>{dl.text}</span>}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {renderTaskDetailPanel()}
             </div>
           </div>
         )}
 
+        {/* ---- PROJECTS ---- */}
         {section === 'projects' && (
-          <div className="col" style={{ gap: 14 }}>
+          <div className="col" style={{ gap: 12 }}>
             <div className="row between">
               <h2>Проекты ({projects.length})</h2>
-              <button className="btn" onClick={loadProjects}><RefreshCw size={15} /> Обновить</button>
+              <button className="btn" onClick={loadProjects}><RefreshCw size={15} /></button>
             </div>
             <div className="grid-cards">
               {projects.map(p => (
-                <div key={p.ID} className="card clickable col" onClick={() => { openProject(p); setSection('production'); }}>
-                  <div className="row between">
-                    <span className="pill">{p.PROJECT === 'Y' ? 'Проект' : 'Группа'}</span>
-                    <span className="muted">#{p.ID}</span>
-                  </div>
+                <div key={p.ID} className={`card clickable col ${selectedProject?.ID === p.ID ? 'selected' : ''}`} onClick={() => { openProject(p); }}>
                   <strong>{p.NAME}</strong>
                   <span className="muted">Участников: {p.NUMBER_OF_MEMBERS || 0}</span>
                 </div>
               ))}
             </div>
+            {selectedProject && (
+              <>
+                <div className="divider" />
+                <h3>{selectedProject.NAME} ({projectTasks.length})</h3>
+                <div className="row wrap">
+                  <button className={`chip ${!projectStageFilter ? 'active' : ''}`} onClick={() => setProjectStageFilter(null)}>Все стадии</button>
+                  {projectStages.map(st => (
+                    <button key={st.ID} className={`chip ${projectStageFilter === String(st.ID) ? 'active' : ''}`} onClick={() => setProjectStageFilter(String(st.ID))}>
+                      {st.TITLE}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid-cards">
+                  {projectTasks.filter(t => !projectStageFilter || String(t.stageId) === projectStageFilter).map(t => {
+                    const st = projectStages.find(s => String(s.ID) === String(t.stageId));
+                    const dl = deadlineCountdown(t.deadline);
+                    return (
+                      <div key={t.id} className="card clickable col" onClick={() => { setSection('tasks'); openTask(t); }}>
+                        <div className="row between">
+                          {st && <span className="pill" style={getStageTone(st.COLOR)}>{st.TITLE}</span>}
+                          <span className="muted">#{t.id}</span>
+                        </div>
+                        <strong style={{ fontSize: 13.5 }}>{t.title}</strong>
+                        <div className="row">
+                          {t.deadline && <span className="muted">{fmtDate(t.deadline)}</span>}
+                          {dl && String(t.status) !== '5' && <span className={`pill ${dl.tone}`}>{dl.text}</span>}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
           </div>
         )}
 
+        {/* ---- PRODUCTION (ASSEMBLER / COORDINATOR) ---- */}
         {section === 'production' && (
-          <div className="col" style={{ gap: 14 }}>
+          <div className="col" style={{ gap: 12 }}>
             <div className="row between wrap">
-              <h2>{selectedProject?.NAME || 'Производство'}</h2>
+              <h2>Сборщик / Координатор · {selectedProject?.NAME || 'Производство'}</h2>
+              <button className="btn" onClick={() => selectedProject && openProject(selectedProject)}><RefreshCw size={15} /></button>
+            </div>
+            <div className="row wrap">
+              {([['assembler', 'Сборщик'], ['coordinator', 'Координатор (1С)'], ['all', 'Все подзадачи']] as const).map(([m, l]) => (
+                <button key={m} className={`chip ${prodMode === m ? 'active' : ''}`} onClick={() => setProdMode(m)}>{l}</button>
+              ))}
+            </div>
+            <div className={selectedTask ? 'split' : 'grid-cards'}>
+              <div className="col">
+                {prodTasks.map(t => {
+                  const st = projectStages.find(s => String(s.ID) === String(t.stageId));
+                  const dl = deadlineCountdown(t.deadline);
+                  const t1c = projectStages.find(s => /отчет|отчёт|1с|1c/i.test(String(s.TITLE || '')));
+                  const tDone = projectStages.find(s => /сделан/i.test(String(s.TITLE || '')));
+                  return (
+                    <div key={t.id} className={`card clickable col ${selectedTask?.id === t.id ? 'selected' : ''}`} onClick={() => openTask(t)}>
+                      <div className="row between">
+                        {st && <span className="pill" style={getStageTone(st.COLOR)}>{st.TITLE}</span>}
+                        <span className="muted">#{t.id}</span>
+                      </div>
+                      <strong style={{ fontSize: 14 }}>{t.title}</strong>
+                      <div className="row between wrap">
+                        <div className="row">
+                          {t.deadline && <span className="muted">Срок: {fmtDate(t.deadline)}</span>}
+                          {dl && <span className={`pill ${dl.tone}`}>{dl.text}</span>}
+                        </div>
+                        {prodMode !== 'coordinator' && t1c && (
+                          <button className="btn sm primary" onClick={e => { e.stopPropagation(); moveTaskStage(t.id, t1c.ID, t1c.TITLE); }}>В 1С</button>
+                        )}
+                        {prodMode === 'coordinator' && (
+                          <button className="btn sm success" onClick={e => {
+                            e.stopPropagation();
+                            if (tDone) moveTaskStage(t.id, tDone.ID, tDone.TITLE);
+                            runTaskAction(t.id, 'complete', 'Завершено');
+                          }}>→ Сделаны</button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {renderTaskDetailPanel()}
+            </div>
+          </div>
+        )}
+
+        {/* ---- STOREKEEPER ---- */}
+        {section === 'storekeeper' && (
+          <div className="col" style={{ gap: 12 }}>
+            <div className="row between">
+              <h2>Кладовщик ({storeTasks.length})</h2>
+              <button className="btn" onClick={loadTasks}><RefreshCw size={15} /></button>
+            </div>
+            <div className="row wrap">
+              <input className="input" style={{ maxWidth: 300 }} placeholder="Поиск..." value={storeSearch} onChange={e => setStoreSearch(e.target.value)} />
+              <button className={`chip ${storeMode === 'receive' ? 'active' : ''}`} onClick={() => { setStoreMode('receive'); setSelectedTask(null); }}>Получение</button>
+              <button className={`chip ${storeMode === 'ship' ? 'active' : ''}`} onClick={() => { setStoreMode('ship'); setSelectedTask(null); }}>Отгрузить</button>
+              <button className={`chip ${storeShowAll ? 'active' : ''}`} onClick={() => setStoreShowAll(!storeShowAll)}>{storeShowAll ? 'Все' : 'Активные'}</button>
+            </div>
+            <div className={selectedTask ? 'split' : 'grid-cards'}>
+              <div className="col">
+                {storeTasks.map(t => (
+                  <div key={t.id} className={`card clickable col ${selectedTask?.id === t.id ? 'selected' : ''}`} onClick={() => openTask(t, storeMode)}>
+                    <div className="row between">
+                      <span className={`pill ${String(t.status) === '5' ? 'green' : ''}`}>{STATUS_LABELS[String(t.status)] || 'Задача'}</span>
+                      <span className="muted">#{t.id}</span>
+                    </div>
+                    <strong style={{ fontSize: 14 }}>{t.title}</strong>
+                    {t.deadline && <span className="muted">Срок: {fmtDate(t.deadline)}</span>}
+                  </div>
+                ))}
+              </div>
+              {renderTaskDetailPanel(storeMode)}
+            </div>
+          </div>
+        )}
+
+        {/* ---- QC / BITRIX24 DISK ---- */}
+        {section === 'qc' && (
+          <div className="col" style={{ gap: 12 }}>
+            <div className="row between wrap">
+              <div>
+                <h2>Фото ОТК</h2>
+                <div className="muted">{['ОТК', ...qcStack.map(f => f.NAME)].join(' / ')}</div>
+              </div>
               <div className="row">
-                <button className={`chip ${prodMode === 'assembler' ? 'active' : ''}`} onClick={() => setProdMode('assembler')}>Сборщик</button>
-                <button className={`chip ${prodMode === 'coordinator' ? 'active' : ''}`} onClick={() => setProdMode('coordinator')}>Координатор (1С)</button>
-                <button className={`chip ${prodMode === 'all' ? 'active' : ''}`} onClick={() => setProdMode('all')}>Все</button>
-                <button className="btn" onClick={() => selectedProject && openProject(selectedProject)}><RefreshCw size={15} /></button>
+                {qcStack.length > 0 && <button className="btn" onClick={() => loadQcFolder(qcStack.slice(0, -1))}>← Назад</button>}
+                <button className="btn primary" onClick={() => {
+                  setQcUploadParent(qcStack[0]?.NAME || '');
+                  setQcUploadProduct(qcStack[1]?.NAME || '');
+                  setQcUploadSerial(qcStack[2]?.NAME || '');
+                  setShowQcUploadModal(true);
+                }}><Camera size={14} /> Загрузить фото ОТК</button>
+                <button className="btn" onClick={() => loadQcFolder(qcStack)}><RefreshCw size={15} /></button>
               </div>
             </div>
+            <input className="input" style={{ maxWidth: 360 }} placeholder="Фильтр папок и файлов..." value={qcSearch} onChange={e => setQcSearch(e.target.value)} />
             <div className="grid-cards">
-              {prodSubtasks.map(t => (
-                <div key={t.id} className="card col">
-                  <div className="row between">
-                    <span className="pill">{projectStages.find((s: any) => String(s.ID) === String(t.stageId))?.TITLE || STATUS_LABELS[String(t.status)]}</span>
-                    <span className="muted">#{t.id}</span>
+              {qcFolders.filter(f => !qcSearch || String(f.NAME).toLowerCase().includes(qcSearch.toLowerCase())).map(f => (
+                <div key={f.ID} className="card clickable row" onClick={() => loadQcFolder([...qcStack, f])}>
+                  <Folder size={18} color="var(--primary)" />
+                  <div className="col" style={{ gap: 2 }}>
+                    <strong style={{ fontSize: 14 }}>{f.NAME}</strong>
+                    <span className="muted">{fmtDate(f.UPDATE_TIME || f.CREATE_TIME)}</span>
                   </div>
-                  <strong>{t.title}</strong>
-                  <span className="muted">Срок: {fmtDate(t.deadline)}</span>
-                  <div className="row wrap">
-                    <button className="btn" onClick={() => { openTask(t); setSection('tasks'); }}>Серийники / Комм.</button>
-                    {prodMode === 'coordinator' ? (
-                      <button className="btn primary" onClick={() => completeAsCoordinator(t)}>→ Сделаны</button>
-                    ) : stage1c ? (
-                      <button className="btn primary" onClick={() => moveStage(t.id, stage1c.ID, stage1c.TITLE)}>В 1С →</button>
-                    ) : null}
+                </div>
+              ))}
+              {qcFiles.filter(f => !qcSearch || String(f.NAME).toLowerCase().includes(qcSearch.toLowerCase())).map(f => (
+                <div key={f.ID} className="card clickable row between" onClick={() => window.b24.openExternal(f.DOWNLOAD_URL || f.DETAIL_URL)}>
+                  <div className="row" style={{ overflow: 'hidden' }}>
+                    <Paperclip size={16} />
+                    <span style={{ fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.NAME}</span>
                   </div>
+                  <span className="pill">Открыть</span>
                 </div>
               ))}
             </div>
           </div>
         )}
 
+        {/* ---- CRM ---- */}
         {section === 'crm' && (
-          <div className="col" style={{ gap: 14 }}>
+          <div className="col" style={{ gap: 12 }}>
             <div className="row between wrap">
-              <div className="row wrap">
-                {(['deals', 'leads', 'contacts', 'companies', 'activities'] as CrmTab[]).map(t => (
-                  <button key={t} className={`chip ${crmTab === t ? 'active' : ''}`} onClick={() => { setCrmTab(t); loadCrm(t); }}>
-                    {t === 'deals' ? 'Сделки' : t === 'leads' ? 'Лиды' : t === 'contacts' ? 'Контакты' : t === 'companies' ? 'Компании' : 'Дела'}
-                  </button>
-                ))}
-              </div>
-              <button className="btn" onClick={() => loadCrm(crmTab)}><RefreshCw size={15} /> Обновить</button>
-            </div>
-            {crmTab === 'deals' && dealCategories.length > 1 && (
-              <div className="row wrap">
-                {dealCategories.map(c => (
-                  <button key={c.ID} className={`chip ${selectedCategoryId === String(c.ID) ? 'active' : ''}`} onClick={() => {
-                    const id = String(c.ID);
-                    setSelectedCategoryId(id);
-                    loadCrm('deals', id);
-                  }}>{c.NAME}</button>
-                ))}
-              </div>
-            )}
-            {crmTab === 'activities' && (
+              <h2>CRM</h2>
               <div className="row">
-                <button className={`chip ${hideCompletedAct ? 'active' : ''}`} onClick={() => setHideCompletedAct(true)}>Активные</button>
-                <button className={`chip ${!hideCompletedAct ? 'active' : ''}`} onClick={() => setHideCompletedAct(false)}>Все</button>
+                {crmTab === 'deals' && (
+                  <button className="btn sm" onClick={() => setIsKanban(!isKanban)}>
+                    {isKanban ? <List size={14} /> : <LayoutGrid size={14} />} {isKanban ? 'Список' : 'Канбан'}
+                  </button>
+                )}
+                <button className="btn" onClick={() => loadCrm(crmTab, selectedCategoryId)}><RefreshCw size={15} /></button>
+              </div>
+            </div>
+            <div className="row wrap">
+              {([['deals', 'Сделки'], ['leads', 'Лиды'], ['contacts', 'Контакты'], ['companies', 'Компании'], ['activities', 'Дела']] as const).map(([id, lbl]) => (
+                <button key={id} className={`chip ${crmTab === id ? 'active' : ''}`} onClick={() => { setCrmTab(id); loadCrm(id, selectedCategoryId); }}>{lbl}</button>
+              ))}
+              {crmTab === 'deals' && dealCategories.length > 0 && (
+                <select className="select" style={{ width: 'auto' }} value={selectedCategoryId} onChange={e => { setSelectedCategoryId(e.target.value); loadCrm('deals', e.target.value); }}>
+                  {dealCategories.map(c => <option key={c.ID} value={String(c.ID)}>{c.NAME}</option>)}
+                </select>
+              )}
+              <input className="input" style={{ maxWidth: 260 }} placeholder="Поиск..." value={crmSearch} onChange={e => setCrmSearch(e.target.value)} />
+            </div>
+
+            {crmTab === 'deals' && isKanban ? (
+              <div className="kanban-board">
+                {dealStages.map(st => {
+                  const colDeals = deals.filter(d => String(d.STAGE_ID) === String(st.STATUS_ID) && (!crmSearch || String(d.TITLE || '').toLowerCase().includes(crmSearch.toLowerCase())));
+                  return (
+                    <div key={st.STATUS_ID} className="kanban-col">
+                      <div className="row between"><strong style={{ fontSize: 12.5 }}>{st.NAME}</strong><span className="pill slate">{colDeals.length}</span></div>
+                      {colDeals.map(d => (
+                        <div key={d.ID} className="card clickable col" style={{ padding: 12 }} onClick={() => openDealModal(d)}>
+                          <strong style={{ fontSize: 13 }}>{d.TITLE}</strong>
+                          <span className="muted">{fmtMoney(Number(d.OPPORTUNITY || 0))}</span>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : crmTab === 'deals' ? (
+              <div className="grid-cards">
+                {deals.filter(d => !crmSearch || String(d.TITLE || '').toLowerCase().includes(crmSearch.toLowerCase())).map(d => {
+                  const st = dealStages.find(s => String(s.STATUS_ID) === String(d.STAGE_ID));
+                  return (
+                    <div key={d.ID} className="card clickable col" onClick={() => openDealModal(d)}>
+                      <div className="row between"><span className="pill">{st?.NAME || d.STAGE_ID}</span><span className="muted">#{d.ID}</span></div>
+                      <strong>{d.TITLE}</strong>
+                      <div className="row between"><span style={{ fontWeight: 700, color: 'var(--primary)' }}>{fmtMoney(Number(d.OPPORTUNITY || 0))}</span><span className="muted">{fmtDate(d.DATE_CREATE)}</span></div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : crmTab === 'leads' ? (
+              <div className="grid-cards">
+                {leads.filter(l => !crmSearch || String(l.TITLE || '').toLowerCase().includes(crmSearch.toLowerCase())).map(l => (
+                  <div key={l.ID} className="card col"><strong>{l.TITLE}</strong><span className="muted">{l.STATUS_ID}</span></div>
+                ))}
+              </div>
+            ) : crmTab === 'contacts' ? (
+              <div className="grid-cards">
+                {contacts.filter(c => !crmSearch || `${c.NAME} ${c.LAST_NAME}`.toLowerCase().includes(crmSearch.toLowerCase())).map(c => (
+                  <div key={c.ID} className="card col"><strong>{c.NAME} {c.LAST_NAME}</strong><span className="muted">{c.POST || 'Контакт'}</span></div>
+                ))}
+              </div>
+            ) : crmTab === 'companies' ? (
+              <div className="grid-cards">
+                {companies.filter(c => !crmSearch || String(c.TITLE || '').toLowerCase().includes(crmSearch.toLowerCase())).map(c => (
+                  <div key={c.ID} className="card col"><strong>{c.TITLE}</strong><span className="muted">#{c.ID}</span></div>
+                ))}
+              </div>
+            ) : (
+              <div className="grid-cards">
+                {activities.map(a => (
+                  <div key={a.ID} className="card col">
+                    <div className="row between"><span className={`pill ${a.COMPLETED === 'Y' ? 'green' : 'amber'}`}>{a.COMPLETED === 'Y' ? 'Готово' : 'Активно'}</span><span className="muted">#{a.ID}</span></div>
+                    <strong>{a.SUBJECT || 'Дело'}</strong>
+                    <span className="muted">{fmtDate(a.DEADLINE || a.CREATED)}</span>
+                  </div>
+                ))}
               </div>
             )}
-            <input className="input" placeholder="Поиск в CRM…" value={crmSearch} onChange={e => setCrmSearch(e.target.value)} />
-            <div className="grid-cards">
-              {crmTab === 'deals' && deals.filter(d => !crmSearch || String(d.TITLE).toLowerCase().includes(crmSearch.toLowerCase())).map(d => (
-                <div key={d.ID} className="card col">
-                  <div className="row between">
-                    <span className="pill">{dealStages.find((s: any) => s.STATUS_ID === d.STAGE_ID)?.NAME || d.STAGE_ID}</span>
-                    <span className="muted">#{d.ID}</span>
-                  </div>
-                  <strong>{d.TITLE}</strong>
-                  <span style={{ color: 'var(--primary)', fontWeight: 700 }}>{d.OPPORTUNITY} {d.CURRENCY_ID}</span>
-                </div>
-              ))}
-              {crmTab === 'leads' && leads.map(l => (
-                <div key={l.ID} className="card col">
-                  <span className="pill amber">{l.STATUS_ID}</span>
-                  <strong>{l.TITLE}</strong>
-                </div>
-              ))}
-              {crmTab === 'contacts' && contacts.map(c => (
-                <div key={c.ID} className="card col">
-                  <strong>{[c.NAME, c.LAST_NAME].filter(Boolean).join(' ') || `Контакт #${c.ID}`}</strong>
-                  <span className="muted">{c.PHONE?.[0]?.VALUE || ''}</span>
-                </div>
-              ))}
-              {crmTab === 'companies' && companies.map(c => (
-                <div key={c.ID} className="card col">
-                  <strong>{c.TITLE}</strong>
-                  <span className="muted">{c.PHONE?.[0]?.VALUE || ''}</span>
-                </div>
-              ))}
-              {crmTab === 'activities' && activities.filter(a => (!hideCompletedAct || a.COMPLETED !== 'Y') && (!crmSearch || String(a.SUBJECT || '').toLowerCase().includes(crmSearch.toLowerCase()))).map(a => (
-                <div key={a.ID} className="card col">
-                  <div className="row between">
-                    <span className={`pill ${a.COMPLETED === 'Y' ? 'green' : 'amber'}`}>{a.COMPLETED === 'Y' ? 'Выполнено' : 'Активно'}</span>
-                    <button className="btn danger" style={{ padding: '3px 8px' }} onClick={async () => {
-                      await window.b24.rest('crm.activity.delete', { id: a.ID });
-                      loadCrm('activities');
-                    }}><Trash2 size={13} /></button>
-                  </div>
-                  <strong>{a.SUBJECT}</strong>
-                  <span className="muted">Срок: {fmtDate(a.DEADLINE)}</span>
-                  <button className="btn" onClick={async () => {
-                    await window.b24.rest('crm.activity.update', { id: a.ID, 'fields[COMPLETED]': a.COMPLETED === 'Y' ? 'N' : 'Y' });
-                    loadCrm('activities');
-                  }}>{a.COMPLETED === 'Y' ? 'Вернуть в работу' : 'Отметить выполненным'}</button>
-                </div>
-              ))}
-            </div>
           </div>
         )}
 
+        {/* ---- REPORTS ---- */}
+        {section === 'reports' && (
+          <div className="col" style={{ gap: 12 }}>
+            <div className="row between">
+              <h2>Отчёты CRM (основная воронка)</h2>
+              <button className="btn" onClick={loadReports} disabled={reportLoading}><RefreshCw size={15} /></button>
+            </div>
+            <div className="kpi-row">
+              <div className="kpi-tile"><div className="kpi-label">Сделок</div><div className="kpi-value">{scopedReportDeals.length}</div></div>
+              <div className="kpi-tile"><div className="kpi-label">Сумма</div><div className="kpi-value">{fmtMoney(scopedReportDeals.reduce((s, d) => s + Number(d.OPPORTUNITY || 0), 0))}</div></div>
+              <div className="kpi-tile"><div className="kpi-label">Товаров</div><div className="kpi-value">{reportProductRows.length}</div></div>
+              <div className="kpi-tile"><div className="kpi-label">Контрагентов</div><div className="kpi-value">{reportCpRows.length}</div></div>
+            </div>
+            <div className="row wrap">
+              {([['all', 'Всё время'], ['today', 'Сегодня'], ['7d', '7 дней'], ['30d', '30 дней'], ['month', 'Этот месяц'], ['prev_month', 'Прошлый месяц'], ['year', 'Этот год'], ['custom', 'Свой период']] as const).map(([p, l]) => (
+                <button key={p} className={`chip ${reportPeriod === p ? 'active' : ''}`} onClick={() => setReportPeriod(p)}>{l}</button>
+              ))}
+              {reportPeriod === 'custom' && (
+                <>
+                  <input type="date" className="input" style={{ width: 'auto' }} value={reportFrom} onChange={e => setReportFrom(e.target.value)} />
+                  <input type="date" className="input" style={{ width: 'auto' }} value={reportTo} onChange={e => setReportTo(e.target.value)} />
+                </>
+              )}
+            </div>
+            <div className="row wrap">
+              <button className={`chip ${reportTab === 'products' ? 'active' : ''}`} onClick={() => setReportTab('products')}>По товарам</button>
+              <button className={`chip ${reportTab === 'counterparties' ? 'active' : ''}`} onClick={() => setReportTab('counterparties')}>По контрагентам</button>
+              <button className={`chip ${reportOnlyWon ? 'active' : ''}`} onClick={() => setReportOnlyWon(!reportOnlyWon)}>{reportOnlyWon ? 'Только выигранные' : 'Все стадии'}</button>
+              <button className={`chip ${reportSort === 'revenue' ? 'active' : ''}`} onClick={() => setReportSort('revenue')}>По выручке</button>
+              <button className={`chip ${reportSort === 'qty' ? 'active' : ''}`} onClick={() => setReportSort('qty')}>{reportTab === 'products' ? 'По кол-ву' : 'По сделкам'}</button>
+              <button className={`chip ${reportSort === 'freq' ? 'active' : ''}`} onClick={() => setReportSort('freq')}>{reportTab === 'products' ? 'По частоте' : 'По позициям'}</button>
+              <input className="input" style={{ maxWidth: 260 }} placeholder="Поиск..." value={reportSearch} onChange={e => setReportSearch(e.target.value)} />
+            </div>
+            {reportLoading ? <div className="card">Загрузка отчётов и товарных позиций…</div> : (
+              <div className="col">
+                {reportTab === 'products' ? reportProductRows.map(r => (
+                  <div key={r.name} className="card row between wrap">
+                    <div className="col" style={{ gap: 2 }}>
+                      <strong>{r.name}</strong>
+                      <span className="muted">Сделок: {r.deals.size} · Кол-во: {r.qty} {r.unit} · Сред.: {fmtMoney(r.qty > 0 ? r.rev / r.qty : 0)}</span>
+                    </div>
+                    <strong style={{ color: 'var(--primary)' }}>{fmtMoney(r.rev)}</strong>
+                  </div>
+                )) : reportCpRows.map(r => (
+                  <div key={r.name} className="card row between wrap">
+                    <div className="col" style={{ gap: 2 }}>
+                      <strong>{r.name}</strong>
+                      <span className="muted">Сделок: {r.deals} · Позиций: {r.positions} · Сред. чек: {fmtMoney(r.deals > 0 ? r.rev / r.deals : 0)}</span>
+                    </div>
+                    <strong style={{ color: 'var(--primary)' }}>{fmtMoney(r.rev)}</strong>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ---- NOTIFICATIONS ---- */}
         {section === 'notifications' && (
           <div className="col" style={{ gap: 12 }}>
             <div className="row between">
-              <h2>Уведомления</h2>
+              <h2>Уведомления {unreadCount > 0 ? `(${unreadCount})` : ''}</h2>
               <div className="row">
-                <button className="btn" onClick={async () => { await window.b24.rest('im.notify.read.all'); loadNotifications(); }}>Прочитать все</button>
-                <button className="btn" onClick={loadNotifications}><RefreshCw size={15} /></button>
+                {unreadCount > 0 && (
+                  <button className="btn" onClick={async () => { await window.b24.rest('im.notify.read.all'); loadNotifications(false); }}>
+                    <CheckSquare size={14} /> Прочитать все
+                  </button>
+                )}
+                <button className="btn" onClick={() => loadNotifications(false)}><RefreshCw size={15} /></button>
               </div>
             </div>
-            {notifications.map((n: any) => (
-              <div key={n.id} className="card col">
-                <div className="row between">
-                  <span className="pill">{n.notify_module || 'Битрикс24'}</span>
-                  <span className="muted">{fmtDate(n.date)}</span>
-                </div>
-                <strong>{cleanText(n.title)}</strong>
-                <span className="muted">{cleanText(n.text)}</span>
-              </div>
-            ))}
+            <div className="col">
+              {notifications.map(n => {
+                const unread = isNotificationUnread(n);
+                return (
+                  <div key={n.id} className="card clickable col" onClick={async () => { if (unread) { await window.b24.rest('im.notify.read', { id: n.id }); loadNotifications(false); } }}>
+                    <div className="row between">
+                      <div className="row">{unread && <span className="unread-dot" />}<strong>{cleanText(n.title) || 'Уведомление'}</strong></div>
+                      <span className="muted">{fmtDate(n.date)}</span>
+                    </div>
+                    <div className="muted" style={{ fontSize: 13 }}>{cleanText(n.text)}</div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
 
+        {/* ---- SETTINGS ---- */}
         {section === 'settings' && (
-          <div className="col" style={{ maxWidth: 760, gap: 16 }}>
+          <div className="col" style={{ gap: 16, maxWidth: 800 }}>
             <h2>Настройки</h2>
             <div className="card col">
-              <strong>Компоновка и навигация</strong>
+              <strong>Системные уведомления Windows</strong>
+              <label className="row" style={{ cursor: 'pointer' }}>
+                <input type="checkbox" checked={desktopNotify} onChange={e => setDesktopNotify(e.target.checked)} />
+                Показывать всплывающие уведомления о новых событиях (проверка каждые 60 сек)
+              </label>
+            </div>
+            <div className="card col">
+              <strong>Тема оформления (6 стилей)</strong>
               <div className="grid-cards">
-                {LAYOUTS.map(l => (
-                  <div key={l.id} className="card clickable col" style={{ borderColor: layout === l.id ? 'var(--primary)' : undefined }} onClick={() => setLayout(l.id)}>
-                    <strong>{l.name}</strong>
-                    <span className="muted">{l.desc}</span>
-                  </div>
+                {THEMES.map(t => (
+                  <button key={t.id} className={`card clickable col ${theme === t.id ? 'selected' : ''}`} style={{ textAlign: 'left' }} onClick={() => setTheme(t.id)}>
+                    <strong>{t.name}</strong><span className="muted">{t.desc}</span>
+                  </button>
                 ))}
               </div>
             </div>
             <div className="card col">
-              <strong>Оформление</strong>
+              <strong>Компоновка интерфейса</strong>
               <div className="grid-cards">
-                {THEMES.map(t => (
-                  <div key={t.id} className="card clickable col" style={{ borderColor: theme === t.id ? 'var(--primary)' : undefined }} onClick={() => setTheme(t.id)}>
-                    <strong>{t.name}</strong>
-                    <span className="muted">{t.desc}</span>
-                  </div>
+                {LAYOUTS.map(l => (
+                  <button key={l.id} className={`card clickable col ${layout === l.id ? 'selected' : ''}`} style={{ textAlign: 'left' }} onClick={() => setLayout(l.id)}>
+                    <strong>{l.name}</strong><span className="muted">{l.desc}</span>
+                  </button>
                 ))}
               </div>
-            </div>
-            <div className="card row between">
-              <div>
-                <strong>{session.portalDomain}</strong>
-                <div className="muted">User ID: {session.userId}</div>
-              </div>
-              <button className="btn danger" onClick={async () => { await window.b24.logout(); setSession(null); }}>
-                <LogOut size={15} /> Выйти
-              </button>
             </div>
           </div>
         )}
@@ -701,14 +1536,116 @@ export default function App() {
 
       {layout === 'classic_dock' && (
         <nav className="dock-bottom">
-          {navItems.map(n => (
-            <button key={n.id} className={`nav-btn ${section === n.id ? 'active' : ''}`} style={{ width: 'auto' }} onClick={() => onNavClick(n.id)}>
-              {n.icon}
-              <span>{n.label}</span>
-            </button>
+          {navItems.slice(0, 7).map(n => (
+            <button key={n.id} className={`chip ${section === n.id ? 'active' : ''}`} onClick={() => onNav(n.id)}>{n.label}</button>
           ))}
         </nav>
       )}
+
+      {/* ---- MODALS ---- */}
+      {showCreateTask && (
+        <div className="modal-backdrop" onClick={() => setShowCreateTask(false)}>
+          <div className="card modal col" onClick={e => e.stopPropagation()}>
+            <h3>Новая задача</h3>
+            <input className="input" placeholder="Название задачи" value={newTaskTitle} onChange={e => setNewTaskTitle(e.target.value)} />
+            <textarea className="textarea" rows={4} placeholder="Описание" value={newTaskDesc} onChange={e => setNewTaskDesc(e.target.value)} />
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button className="btn" onClick={() => setShowCreateTask(false)}>Отмена</button>
+              <button className="btn primary" onClick={createTask} disabled={!newTaskTitle.trim()}>Создать</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showProductsModal && selectedTask && (() => {
+        const stages = stagesCache[String(selectedTask.groupId)] || projectStages;
+        const matSt = stages.find(s => String(s.TITLE || '').toLowerCase().includes('заказ') && String(s.TITLE || '').toLowerCase().includes('материал'))
+          || stages.find(s => String(s.TITLE || '').toLowerCase().includes('материал'));
+        const gorbSt = stages.find(s => /горбатов|гобатов/i.test(String(s.TITLE || '')));
+        return (
+          <div className="modal-backdrop" onClick={() => setShowProductsModal(false)}>
+            <div className="card modal col" onClick={e => e.stopPropagation()}>
+              <h3>Подзадачи из товаров ({selectedProductIdx.size}/{productCandidates.length})</h3>
+              <div className="col" style={{ maxHeight: 300, overflowY: 'auto' }}>
+                {productCandidates.map((title, idx) => (
+                  <label key={idx} className="row" style={{ cursor: 'pointer', fontSize: 13 }}>
+                    <input
+                      type="checkbox"
+                      checked={selectedProductIdx.has(idx)}
+                      onChange={e => {
+                        const next = new Set(selectedProductIdx);
+                        if (e.target.checked) next.add(idx); else next.delete(idx);
+                        setSelectedProductIdx(next);
+                      }}
+                    />
+                    {title}
+                  </label>
+                ))}
+              </div>
+              <div className="row wrap" style={{ justifyContent: 'flex-end' }}>
+                {matSt && <button className="btn" onClick={() => createSubtasksFromProducts(matSt.ID)}>Закупка → {matSt.TITLE}</button>}
+                {gorbSt && <button className="btn primary" onClick={() => createSubtasksFromProducts(gorbSt.ID)}>Производство → {gorbSt.TITLE}</button>}
+                <button className="btn" onClick={() => createSubtasksFromProducts(null)}>Просто создать</button>
+                <button className="btn" onClick={() => setShowProductsModal(false)}>Отмена</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {selectedDeal && (
+        <div className="modal-backdrop" onClick={() => setSelectedDeal(null)}>
+          <div className="card modal col" onClick={e => e.stopPropagation()}>
+            <div className="row between"><h3>{selectedDeal.TITLE}</h3><button className="btn sm" onClick={() => setSelectedDeal(null)}>Закрыть</button></div>
+            <span className="pill">{fmtMoney(Number(selectedDeal.OPPORTUNITY || 0))} · #{selectedDeal.ID}</span>
+            <strong style={{ fontSize: 13 }}>Состав оборудования / товаров ({selectedDealProducts.length})</strong>
+            {selectedDealProducts.length === 0 ? <span className="muted">Товаров нет</span> : (
+              <div className="col" style={{ gap: 6 }}>
+                {selectedDealProducts.map((p: any, i: number) => (
+                  <div key={i} className="row between" style={{ background: 'var(--surface-muted)', padding: '7px 10px', borderRadius: 10, fontSize: 13 }}>
+                    <span>{p.PRODUCT_NAME}</span>
+                    <strong>{p.QUANTITY} {p.MEASURE_NAME || 'шт.'}</strong>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="divider" />
+            <strong style={{ fontSize: 13 }}>Комментарии и файлы ({selectedDealComments.length})</strong>
+            {selectedDealComments.map((c: any) => (
+              <div key={c.ID} style={{ background: 'var(--surface-muted)', padding: '8px 10px', borderRadius: 10 }}>
+                <div style={{ fontSize: 12.5 }}>{cleanText(c.COMMENT)}</div>
+                {resolveTimelineFiles(c).map(f => (
+                  <button key={f.id + f.name} className="btn sm" style={{ marginTop: 4 }} onClick={() => window.b24.openExternal(f.url)}><Paperclip size={12} /> {f.name}</button>
+                ))}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {showQcUploadModal && (
+        <div className="modal-backdrop" onClick={() => !qcUploading && setShowQcUploadModal(false)}>
+          <div className="card modal col" onClick={e => e.stopPropagation()}>
+            <h3>Загрузить фото ОТК</h3>
+            <div className="muted">ОТК / {qcUploadParent || '...'} / {qcUploadProduct || '...'} / {qcUploadSerial || '...'}</div>
+            <input className="input" placeholder="Заказ (родительская задача без «Сборка»)" value={qcUploadParent} onChange={e => setQcUploadParent(e.target.value)} />
+            <input className="input" placeholder="Наименование товара" value={qcUploadProduct} onChange={e => setQcUploadProduct(e.target.value)} />
+            <input className="input" placeholder="Серийный номер *" value={qcUploadSerial} onChange={e => setQcUploadSerial(e.target.value)} />
+            <label className="col" style={{ gap: 4 }}><span style={{ fontSize: 12.5, fontWeight: 600 }}>Общий вид * ({qcPhotoGeneral.length})</span><input type="file" accept="image/*" multiple onChange={e => setQcPhotoGeneral(Array.from(e.target.files || []))} /></label>
+            <label className="col" style={{ gap: 4 }}><span style={{ fontSize: 12.5, fontWeight: 600 }}>Комплектация * ({qcPhotoKit.length})</span><input type="file" accept="image/*" multiple onChange={e => setQcPhotoKit(Array.from(e.target.files || []))} /></label>
+            <label className="col" style={{ gap: 4 }}><span style={{ fontSize: 12.5 }}>Шильдик / S/N ({qcPhotoLabel.length})</span><input type="file" accept="image/*" multiple onChange={e => setQcPhotoLabel(Array.from(e.target.files || []))} /></label>
+            <label className="col" style={{ gap: 4 }}><span style={{ fontSize: 12.5 }}>Упаковка ({qcPhotoPack.length})</span><input type="file" accept="image/*" multiple onChange={e => setQcPhotoPack(Array.from(e.target.files || []))} /></label>
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button className="btn" onClick={() => setShowQcUploadModal(false)} disabled={qcUploading}>Отмена</button>
+              <button className="btn primary" onClick={uploadQcFiles} disabled={qcUploading || !qcUploadParent.trim() || !qcUploadSerial.trim() || !qcPhotoGeneral.length || !qcPhotoKit.length}>
+                {qcUploading ? 'Загрузка…' : 'Загрузить на Диск'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toast && <div className="toast">{toast}</div>}
     </div>
   );
 }
