@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, session, shell, Notification } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -89,8 +89,49 @@ ipcMain.handle('b24:logout', async () => {
 });
 
 ipcMain.handle('b24:openExternal', (_e, url) => {
-  if (url && (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('mailto:') || url.startsWith('tel:'))) {
-    shell.openExternal(url);
+  if (!url) return;
+  const sess = loadSession();
+  let fullUrl = String(url).trim();
+  if (fullUrl.startsWith('/') && sess?.portalDomain) {
+    fullUrl = `https://${sess.portalDomain}${fullUrl}`;
+  }
+  if (fullUrl.startsWith('http://') || fullUrl.startsWith('https://') || fullUrl.startsWith('mailto:') || fullUrl.startsWith('tel:')) {
+    shell.openExternal(fullUrl);
+  }
+});
+
+ipcMain.handle('b24:notify', (_e, { title, body }) => {
+  try {
+    if (Notification.isSupported()) {
+      new Notification({ title: String(title || 'Bitrix24'), body: String(body || '') }).show();
+    }
+  } catch {}
+  return true;
+});
+
+ipcMain.handle('b24:uploadDiskFile', async (_e, { uploadUrl, fieldName = 'file', fileName, base64Data, mimeType = 'image/jpeg' }) => {
+  const sess = loadSession();
+  if (!sess) return { error: 'SESSION_EXPIRED', message: 'Не выполнен вход в Битрикс24' };
+  try {
+    const buffer = Buffer.from(base64Data, 'base64');
+    const form = new FormData();
+    const blob = new Blob([buffer], { type: mimeType });
+    form.append(fieldName || 'file', blob, fileName || 'photo.jpg');
+    const res = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: {
+        'Cookie': sess.cookies,
+        'X-Bitrix-Csrf-Token': sess.sessid,
+        'Accept': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36'
+      },
+      body: form
+    });
+    const text = await res.text();
+    if (!res.ok) return { error: 'UPLOAD_ERROR', message: `HTTP ${res.status}: ${text.slice(0, 200)}` };
+    return JSON.parse(text);
+  } catch (err) {
+    return { error: 'UPLOAD_ERROR', message: String(err?.message || err) };
   }
 });
 
