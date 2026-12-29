@@ -248,7 +248,7 @@ export default function App() {
   const lastNotifyIdRef = useRef<number>(Number(localStorage.getItem('b24_last_notify_id') || '0'));
 
   // App updates
-  const [appVersion, setAppVersion] = useState('2.1.0');
+  const [appVersion, setAppVersion] = useState('2.1.2');
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateStatusText, setUpdateStatusText] = useState('');
@@ -879,6 +879,13 @@ export default function App() {
 
   const projectNamesById = useMemo(() => Object.fromEntries(projects.map(p => [String(p.ID), String(p.NAME || '')])), [projects]);
 
+  const knownTasksById = useMemo(() => {
+    const map: Record<string, any> = {};
+    for (const t of tasks) map[String(t.id)] = t;
+    for (const t of projectTasks) map[String(t.id)] = t;
+    return map;
+  }, [tasks, projectTasks]);
+
   const visibleTasks = useMemo(() => {
     return tasks.filter(t => {
       if (hideCompleted && taskStatusFilter !== '5' && String(t.status) === '5') return false;
@@ -1212,13 +1219,6 @@ export default function App() {
       </div>
     );
   };
-
-  const knownTasksById = useMemo(() => {
-    const map: Record<string, any> = {};
-    for (const t of tasks) map[String(t.id)] = t;
-    for (const t of projectTasks) map[String(t.id)] = t;
-    return map;
-  }, [tasks, projectTasks]);
 
   const toggleParentCollapse = (key: string) => {
     setCollapsedParents(prev => {
