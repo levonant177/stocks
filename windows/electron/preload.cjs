@@ -6,5 +6,7 @@ contextBridge.exposeInMainWorld('b24', {
   logout: () => ipcRenderer.invoke('b24:logout'),
   rest: (method, params = {}, httpMethod = 'POST') =>
     ipcRenderer.invoke('b24:rest', { method, params, httpMethod }),
-  openExternal: (url) => ipcRenderer.invoke('b24:openExternal', url)
+  uploadDiskFile: (payload) => ipcRenderer.invoke('b24:uploadDiskFile', payload),
+  openExternal: (url) => ipcRenderer.invoke('b24:openExternal', url),
+  notify: (title, body) => ipcRenderer.invoke('b24:notify', { title, body })
 });
