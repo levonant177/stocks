@@ -3,8 +3,39 @@ import ReactDOM from 'react-dom/client';
 import App from './App';
 import './styles.css';
 
+class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { error: null };
+  }
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div style={{ padding: 24, fontFamily: 'system-ui, sans-serif', color: '#111', background: '#fff', minHeight: '100vh' }}>
+          <h2 style={{ marginBottom: 8 }}>Ошибка запуска интерфейса</h2>
+          <pre style={{ background: '#f3f4f6', padding: 12, borderRadius: 8, whiteSpace: 'pre-wrap', fontSize: 12 }}>
+            {String(this.state.error?.stack || this.state.error?.message || this.state.error)}
+          </pre>
+          <button
+            style={{ marginTop: 12, padding: '8px 16px', cursor: 'pointer' }}
+            onClick={() => window.location.reload()}
+          >
+            Перезагрузить
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
   </React.StrictMode>
 );
