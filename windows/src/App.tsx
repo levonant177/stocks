@@ -99,6 +99,51 @@ function sanitizeDiskName(raw: string, fallback: string): string {
   return (c || fallback).slice(0, 100);
 }
 
+interface TaskGroup {
+  key: string;
+  parentTask: any | null;
+  parentId: string;
+  parentTitle: string;
+  subtasks: any[];
+}
+
+function groupTasksByParent(list: any[], knownById: Record<string, any>): TaskGroup[] {
+  const groups = new Map<string, TaskGroup>();
+  const order: string[] = [];
+
+  const ensureGroup = (key: string, parentId: string, parentTask: any | null) => {
+    let g = groups.get(key);
+    if (!g) {
+      const resolved = parentTask || knownById[parentId] || null;
+      g = {
+        key,
+        parentTask: resolved && list.some(x => String(x.id) === String(resolved.id)) ? resolved : parentTask,
+        parentId,
+        parentTitle: resolved?.title || `Родительская задача #${parentId}`,
+        subtasks: []
+      };
+      groups.set(key, g);
+      order.push(key);
+    } else if (parentTask && !g.parentTask) {
+      g.parentTask = parentTask;
+      g.parentTitle = parentTask.title || g.parentTitle;
+    }
+    return g;
+  };
+
+  for (const t of list) {
+    const pid = t.parentId && String(t.parentId) !== '0' ? String(t.parentId) : '';
+    if (pid) {
+      const g = ensureGroup(pid, pid, null);
+      g.subtasks.push(t);
+    } else {
+      ensureGroup(String(t.id), String(t.id), t);
+    }
+  }
+
+  return order.map(k => groups.get(k)!);
+}
+
 export default function App() {
   const [session, setSession] = useState<any>(null);
   const [domainInput, setDomainInput] = useState(localStorage.getItem('b24_domain') || '');
@@ -115,6 +160,8 @@ export default function App() {
   const [projects, setProjects] = useState<any[]>([]);
   const [stagesCache, setStagesCache] = useState<Record<string, any[]>>({});
   const [hideCompleted, setHideCompleted] = useState(true);
+  const [groupByParent, setGroupByParent] = useState(true);
+  const [collapsedParents, setCollapsedParents] = useState<Set<string>>(new Set());
   const [taskStatusFilter, setTaskStatusFilter] = useState<'all' | '3' | '2' | '5'>('all');
   const [taskSearch, setTaskSearch] = useState('');
   const [showCreateTask, setShowCreateTask] = useState(false);
@@ -143,6 +190,7 @@ export default function App() {
   const [projectTasks, setProjectTasks] = useState<any[]>([]);
   const [projectStages, setProjectStages] = useState<any[]>([]);
   const [projectStageFilter, setProjectStageFilter] = useState<string | null>(null);
+  const [projectHideCompleted, setProjectHideCompleted] = useState(true);
   const [prodMode, setProdMode] = useState<'assembler' | 'coordinator' | 'all'>('assembler');
 
   // Storekeeper
@@ -1165,6 +1213,117 @@ export default function App() {
     );
   };
 
+  const knownTasksById = useMemo(() => {
+    const map: Record<string, any> = {};
+    for (const t of tasks) map[String(t.id)] = t;
+    for (const t of projectTasks) map[String(t.id)] = t;
+    return map;
+  }, [tasks, projectTasks]);
+
+  const toggleParentCollapse = (key: string) => {
+    setCollapsedParents(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const renderTaskCard = (t: any, inProject = false, extra?: React.ReactNode) => {
+    const pName = inProject ? '' : projectNamesById[String(t.groupId)];
+    const st = (inProject ? projectStages : (stagesCache[String(t.groupId)] || []))
+      .find(s => String(s.ID) === String(t.stageId));
+    const dl = deadlineCountdown(t.deadline);
+    return (
+      <div
+        key={t.id}
+        className={`card clickable col ${selectedTask?.id === t.id ? 'selected' : ''}`}
+        onClick={() => {
+          if (inProject) setSection('tasks');
+          openTask(t);
+        }}
+      >
+        <div className="row between">
+          <div className="row wrap">
+            <span className={`pill ${String(t.status) === '5' ? 'green' : ''}`}>{STATUS_LABELS[String(t.status)] || 'Задача'}</span>
+            {st && <span className="pill" style={getStageTone(st.COLOR)}>{st.TITLE}</span>}
+            {extra}
+          </div>
+          <span className="muted">#{t.id}</span>
+        </div>
+        <strong style={{ fontSize: inProject ? 13.5 : 14 }}>{t.title}</strong>
+        <div className="row between wrap">
+          {pName ? <span className="muted"><Folder size={12} style={{ verticalAlign: -2 }} /> {pName}</span> : <span />}
+          <div className="row">
+            {t.deadline && <span className="muted">{fmtDate(t.deadline)}</span>}
+            {dl && String(t.status) !== '5' && <span className={`pill ${dl.tone}`}>{dl.text}</span>}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderGroupedTasks = (list: any[], inProject = false) => {
+    if (!groupByParent) {
+      return <div className={selectedTask && !inProject ? 'col' : 'grid-cards'}>{list.map(t => renderTaskCard(t, inProject))}</div>;
+    }
+    const groups = groupTasksByParent(list, knownTasksById);
+    return (
+      <div className="col" style={{ gap: 10 }}>
+        {groups.map(g => {
+          const isCollapsed = collapsedParents.has(g.key);
+          const hasSubs = g.subtasks.length > 0;
+          if (!hasSubs && g.parentTask) {
+            return renderTaskCard(g.parentTask, inProject);
+          }
+          return (
+            <div key={g.key} className="col" style={{ gap: 6 }}>
+              {g.parentTask ? (
+                renderTaskCard(
+                  g.parentTask,
+                  inProject,
+                  <button
+                    className="chip"
+                    style={{ padding: '1px 8px', fontSize: 11 }}
+                    onClick={e => { e.stopPropagation(); toggleParentCollapse(g.key); }}
+                  >
+                    {isCollapsed ? '▸' : '▾'} Подзадач: {g.subtasks.length}
+                  </button>
+                )
+              ) : (
+                <div
+                  className="row between clickable"
+                  style={{ padding: '6px 10px', borderRadius: 10, background: 'var(--surface-muted)', cursor: 'pointer' }}
+                  onClick={() => toggleParentCollapse(g.key)}
+                >
+                  <div className="row">
+                    <span style={{ fontSize: 12 }}>{isCollapsed ? '▸' : '▾'}</span>
+                    <strong style={{ fontSize: 12.5 }}>{g.parentTitle}</strong>
+                    <span className="pill">#{g.parentId}</span>
+                  </div>
+                  <span className="muted" style={{ fontSize: 12 }}>Подзадач: {g.subtasks.length}</span>
+                </div>
+              )}
+              {!isCollapsed && (
+                <div
+                  className="col"
+                  style={{
+                    gap: 6,
+                    marginLeft: 18,
+                    paddingLeft: 12,
+                    borderLeft: '2px solid var(--border)'
+                  }}
+                >
+                  {g.subtasks.map(sub => renderTaskCard(sub, inProject))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
   return (
     <div className={`app-shell ${layout === 'top_hub' ? 'layout-top' : ''}`}>
       {layout === 'side_rail' && (
@@ -1216,34 +1375,12 @@ export default function App() {
                   {hideCompleted ? 'Без завершённых' : 'С завершёнными'}
                 </button>
               )}
+              <button className={`chip ${groupByParent ? 'active' : ''}`} onClick={() => setGroupByParent(!groupByParent)}>
+                {groupByParent ? 'По родительским' : 'Плоский список'}
+              </button>
             </div>
-            <div className={selectedTask ? 'split' : 'grid-cards'}>
-              <div className="col">
-                {visibleTasks.map(t => {
-                  const pName = projectNamesById[String(t.groupId)];
-                  const st = stagesCache[String(t.groupId)]?.find(s => String(s.ID) === String(t.stageId));
-                  const dl = deadlineCountdown(t.deadline);
-                  return (
-                    <div key={t.id} className={`card clickable col ${selectedTask?.id === t.id ? 'selected' : ''}`} onClick={() => openTask(t)}>
-                      <div className="row between">
-                        <div className="row wrap">
-                          <span className={`pill ${String(t.status) === '5' ? 'green' : ''}`}>{STATUS_LABELS[String(t.status)] || 'Задача'}</span>
-                          {st && <span className="pill" style={getStageTone(st.COLOR)}>{st.TITLE}</span>}
-                        </div>
-                        <span className="muted">#{t.id}</span>
-                      </div>
-                      <strong style={{ fontSize: 14 }}>{t.title}</strong>
-                      <div className="row between wrap">
-                        {pName ? <span className="muted"><Folder size={12} style={{ verticalAlign: -2 }} /> {pName}</span> : <span />}
-                        <div className="row">
-                          {t.deadline && <span className="muted">{fmtDate(t.deadline)}</span>}
-                          {dl && String(t.status) !== '5' && <span className={`pill ${dl.tone}`}>{dl.text}</span>}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+            <div className={selectedTask ? 'split' : 'col'}>
+              {renderGroupedTasks(visibleTasks, false)}
               {renderTaskDetailPanel()}
             </div>
           </div>
@@ -1264,39 +1401,51 @@ export default function App() {
                 </div>
               ))}
             </div>
-            {selectedProject && (
-              <>
-                <div className="divider" />
-                <h3>{selectedProject.NAME} ({projectTasks.length})</h3>
-                <div className="row wrap">
-                  <button className={`chip ${!projectStageFilter ? 'active' : ''}`} onClick={() => setProjectStageFilter(null)}>Все стадии</button>
-                  {projectStages.map(st => (
-                    <button key={st.ID} className={`chip ${projectStageFilter === String(st.ID) ? 'active' : ''}`} onClick={() => setProjectStageFilter(String(st.ID))}>
-                      {st.TITLE}
-                    </button>
-                  ))}
-                </div>
-                <div className="grid-cards">
-                  {projectTasks.filter(t => !projectStageFilter || String(t.stageId) === projectStageFilter).map(t => {
-                    const st = projectStages.find(s => String(s.ID) === String(t.stageId));
-                    const dl = deadlineCountdown(t.deadline);
-                    return (
-                      <div key={t.id} className="card clickable col" onClick={() => { setSection('tasks'); openTask(t); }}>
-                        <div className="row between">
-                          {st && <span className="pill" style={getStageTone(st.COLOR)}>{st.TITLE}</span>}
-                          <span className="muted">#{t.id}</span>
-                        </div>
-                        <strong style={{ fontSize: 13.5 }}>{t.title}</strong>
-                        <div className="row">
-                          {t.deadline && <span className="muted">{fmtDate(t.deadline)}</span>}
-                          {dl && String(t.status) !== '5' && <span className={`pill ${dl.tone}`}>{dl.text}</span>}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </>
-            )}
+            {selectedProject && (() => {
+              const stageFiltered = projectTasks.filter(t => !projectStageFilter || String(t.stageId) === projectStageFilter);
+              const completedInProject = stageFiltered.filter(t => String(t.status) === '5').length;
+              const visibleProjectTasks = projectHideCompleted
+                ? stageFiltered.filter(t => String(t.status) !== '5')
+                : stageFiltered;
+              return (
+                <>
+                  <div className="divider" />
+                  <div className="row between wrap">
+                    <h3>
+                      {selectedProject.NAME} ({visibleProjectTasks.length}
+                      {projectHideCompleted && completedInProject > 0 ? ` · скрыто заверш.: ${completedInProject}` : ''})
+                    </h3>
+                    <div className="row wrap">
+                      <button
+                        className={`chip ${!projectHideCompleted ? 'active' : ''}`}
+                        onClick={() => setProjectHideCompleted(!projectHideCompleted)}
+                      >
+                        {projectHideCompleted ? `Показать завершённые (${completedInProject})` : 'Скрыть завершённые'}
+                      </button>
+                      <button
+                        className={`chip ${groupByParent ? 'active' : ''}`}
+                        onClick={() => setGroupByParent(!groupByParent)}
+                      >
+                        {groupByParent ? 'По родительским' : 'Плоский список'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="row wrap">
+                    <button className={`chip ${!projectStageFilter ? 'active' : ''}`} onClick={() => setProjectStageFilter(null)}>Все стадии</button>
+                    {projectStages.map(st => (
+                      <button key={st.ID} className={`chip ${projectStageFilter === String(st.ID) ? 'active' : ''}`} onClick={() => setProjectStageFilter(String(st.ID))}>
+                        {st.TITLE}
+                      </button>
+                    ))}
+                  </div>
+                  {visibleProjectTasks.length === 0 ? (
+                    <div className="muted" style={{ padding: 12 }}>Нет задач по текущему фильтру</div>
+                  ) : (
+                    renderGroupedTasks(visibleProjectTasks, true)
+                  )}
+                </>
+              );
+            })()}
           </div>
         )}
 
