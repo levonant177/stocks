@@ -924,9 +924,19 @@ export default function App() {
     if (!selectedTask) return null;
     const exp = parseSerialExpectation(String(selectedTask.title || ''));
     const serialItems = taskChecklist.filter(i => String(i.PARENT_ID) !== '0');
+    const doneChecklistCount = serialItems.filter(i => String(i.IS_COMPLETE).toUpperCase() === 'Y').length;
     const parentTask = selectedTask.parentId && selectedTask.parentId !== '0'
       ? (projectTasks.find(t => String(t.id) === String(selectedTask.parentId)) || tasks.find(t => String(t.id) === String(selectedTask.parentId)))
       : null;
+    const hasParentTask = Boolean(selectedTask.parentId && String(selectedTask.parentId) !== '0');
+    const isAssemblySubtask = hasParentTask && (
+      parentTask
+        ? String(parentTask.title || '').toLowerCase().includes('сборка')
+        : (
+            section === 'production' ||
+            taskChecklist.some(i => String(i.PARENT_ID) === '0' && String(i.TITLE || '').trim().toLowerCase() === 'серийные номера')
+          )
+    );
     const poaHits = taskCrmTimeline.filter(c => isPowerOfAttorneyText(c.COMMENT));
     const poaFileHits = taskCrmFiles.filter(f => isPowerOfAttorneyText(f.name));
     const hasPoa = poaHits.length > 0 || poaFileHits.length > 0;
@@ -1003,29 +1013,40 @@ export default function App() {
           </>
         )}
 
-        {/* Serial Numbers (for production / tasks) */}
+        {/* Checklist / Serial Numbers */}
         <div className="divider" />
-        <div className="row between">
-          <strong style={{ fontSize: 13 }}>Серийные номера ({serialItems.length})</strong>
-          {exp.isKit ? (
-            <span className={`pill ${serialItems.length ? 'green' : 'amber'}`}>Комплект: {serialItems.length} S/N</span>
-          ) : exp.expected ? (
-            <span className={`pill ${serialItems.length === exp.expected ? 'green' : serialItems.length < exp.expected ? 'red' : 'amber'}`}>
-              {serialItems.length} / {exp.expected}
-            </span>
-          ) : null}
-        </div>
-        {exp.isKit && (
-          <input className="input" placeholder="Номенклатура (например: ИБП, АКБ, Байпас)" value={kitNomenclature} onChange={e => setKitNomenclature(e.target.value)} />
+        {isAssemblySubtask ? (
+          <>
+            <div className="row between">
+              <strong style={{ fontSize: 13 }}>Серийные номера ({serialItems.length})</strong>
+              {exp.isKit ? (
+                <span className={`pill ${serialItems.length ? 'green' : 'amber'}`}>Комплект: {serialItems.length} S/N</span>
+              ) : exp.expected ? (
+                <span className={`pill ${serialItems.length === exp.expected ? 'green' : serialItems.length < exp.expected ? 'red' : 'amber'}`}>
+                  {serialItems.length} / {exp.expected}
+                </span>
+              ) : null}
+            </div>
+            {exp.isKit && (
+              <input className="input" placeholder="Номенклатура (например: ИБП, АКБ, Байпас)" value={kitNomenclature} onChange={e => setKitNomenclature(e.target.value)} />
+            )}
+            <textarea className="textarea" rows={2} placeholder="Введите серийные номера (по одному на строку)..." value={serialDraft} onChange={e => setSerialDraft(e.target.value)} />
+            <div className="row wrap">
+              <button className="btn primary sm" onClick={addSerials} disabled={!serialDraft.trim()}>Добавить серийники</button>
+              <button className="btn sm" onClick={handleGenerateSerials}><Sparkles size={13} /> Сгенерировать S/N</button>
+            </div>
+          </>
+        ) : (
+          <div className="row between">
+            <strong style={{ fontSize: 13 }}>Чек-лист ({doneChecklistCount}/{serialItems.length})</strong>
+          </div>
         )}
-        <textarea className="textarea" rows={2} placeholder="Введите серийные номера (по одному на строку)..." value={serialDraft} onChange={e => setSerialDraft(e.target.value)} />
-        <div className="row wrap">
-          <button className="btn primary sm" onClick={addSerials} disabled={!serialDraft.trim()}>Добавить серийники</button>
-          <button className="btn sm" onClick={handleGenerateSerials}><Sparkles size={13} /> Сгенерировать S/N</button>
-        </div>
 
-        {/* Checklist */}
-        {taskChecklist.filter(i => String(i.PARENT_ID) !== '0').map(item => {
+        {/* Checklist items */}
+        {serialItems.length === 0 && !isAssemblySubtask && (
+          <span className="muted" style={{ fontSize: 12 }}>Пунктов чек-листа пока нет</span>
+        )}
+        {serialItems.map(item => {
           const done = String(item.IS_COMPLETE).toUpperCase() === 'Y';
           return (
             <label key={item.ID} className="row" style={{ cursor: 'pointer', fontSize: 13 }}>
@@ -1035,7 +1056,13 @@ export default function App() {
           );
         })}
         <div className="row">
-          <input className="input" placeholder="Новый пункт чек-листа..." value={checklistDraft} onChange={e => setChecklistDraft(e.target.value)} />
+          <input
+            className="input"
+            placeholder="Новый пункт чек-листа..."
+            value={checklistDraft}
+            onChange={e => setChecklistDraft(e.target.value)}
+            onKeyDown={e => e.key === 'Enter' && checklistDraft.trim() && addChecklistItem(selectedTask.id, checklistDraft)}
+          />
           <button className="btn sm" onClick={() => addChecklistItem(selectedTask.id, checklistDraft)} disabled={!checklistDraft.trim()}>+</button>
         </div>
 
