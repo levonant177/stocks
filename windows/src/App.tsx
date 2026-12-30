@@ -285,7 +285,15 @@ export default function App() {
   const [qcPhotoKit, setQcPhotoKit] = useState<File[]>([]);
   const [qcPhotoLabel, setQcPhotoLabel] = useState<File[]>([]);
   const [qcPhotoPack, setQcPhotoPack] = useState<File[]>([]);
+  const [qcAllowSingle, setQcAllowSingle] = useState(false);
   const [showQcUploadModal, setShowQcUploadModal] = useState(false);
+  const [pendingCopyMatches, setPendingCopyMatches] = useState<{
+    serialNumber: string;
+    sourcePath: string;
+    isFromStock: boolean;
+    photos: any[];
+  }[]>([]);
+  const [copyingQcPhotos, setCopyingQcPhotos] = useState(false);
 
   // CRM
   const [crmTab, setCrmTab] = useState<CrmTab>('deals');
@@ -672,6 +680,111 @@ export default function App() {
     setSerialDraft('');
     showToast(`Добавлено серийников: ${entries.length}`);
     openTask(selectedTask);
+
+    // Search for existing QC photos for newly added serial numbers (e.g. from stock build)
+    const parentTask = selectedTask.parentId && selectedTask.parentId !== '0'
+      ? (projectTasks.find(t => String(t.id) === String(selectedTask.parentId)) || tasks.find(t => String(t.id) === String(selectedTask.parentId)))
+      : null;
+    const excludeParent = sanitizeDiskName(stripAssemblyPrefix(parentTask?.title || selectedTask.title || ''), '').toLowerCase();
+    try {
+      const root = await ensureQcRoot();
+      if (root) {
+        const pRes = await window.b24.rest('disk.folder.getchildren', { id: root.ID });
+        const parentFolders = (Array.isArray(pRes?.result) ? pRes.result : [])
+          .filter((i: any) => i.TYPE === 'folder' && String(i.NAME).toLowerCase() !== excludeParent)
+          .sort((a: any, b: any) => {
+            const sa = String(a.NAME).toLowerCase().includes('склад') ? 1 : 0;
+            const sb = String(b.NAME).toLowerCase().includes('склад') ? 1 : 0;
+            return sb - sa;
+          });
+        const matches: { serialNumber: string; sourcePath: string; isFromStock: boolean; photos: any[] }[] = [];
+        for (const entry of entries) {
+          const cleanSn = entry.split('(')[0].trim();
+          if (!cleanSn) continue;
+          const targetSn = sanitizeDiskName(cleanSn, cleanSn).toLowerCase();
+          let found = false;
+          for (const pf of parentFolders) {
+            if (found) break;
+            const l2Res = await window.b24.rest('disk.folder.getchildren', { id: pf.ID });
+            const l2Folders = (Array.isArray(l2Res?.result) ? l2Res.result : []).filter((i: any) => i.TYPE === 'folder');
+            for (const item of l2Folders) {
+              if (found) break;
+              const nm = String(item.NAME).toLowerCase();
+              if (nm === cleanSn.toLowerCase() || nm === targetSn) {
+                const phRes = await window.b24.rest('disk.folder.getchildren', { id: item.ID });
+                const imgs = (Array.isArray(phRes?.result) ? phRes.result : []).filter((f: any) => f.TYPE === 'file');
+                if (imgs.length) {
+                  matches.push({
+                    serialNumber: cleanSn,
+                    sourcePath: `ОТК / ${pf.NAME} / ${item.NAME}`,
+                    isFromStock: String(pf.NAME).toLowerCase().includes('склад'),
+                    photos: imgs
+                  });
+                  found = true;
+                  break;
+                }
+              }
+              const l3Res = await window.b24.rest('disk.folder.getchildren', { id: item.ID });
+              const snFolder = (Array.isArray(l3Res?.result) ? l3Res.result : []).find(
+                (i: any) => i.TYPE === 'folder' && (String(i.NAME).toLowerCase() === cleanSn.toLowerCase() || String(i.NAME).toLowerCase() === targetSn)
+              );
+              if (snFolder) {
+                const phRes = await window.b24.rest('disk.folder.getchildren', { id: snFolder.ID });
+                const imgs = (Array.isArray(phRes?.result) ? phRes.result : []).filter((f: any) => f.TYPE === 'file');
+                if (imgs.length) {
+                  matches.push({
+                    serialNumber: cleanSn,
+                    sourcePath: `ОТК / ${pf.NAME} / ${item.NAME} / ${snFolder.NAME}`,
+                    isFromStock: String(pf.NAME).toLowerCase().includes('склад'),
+                    photos: imgs
+                  });
+                  found = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (matches.length) setPendingCopyMatches(matches);
+      }
+    } catch {}
+  };
+
+  const confirmCopyQcPhotos = async () => {
+    if (!selectedTask || !pendingCopyMatches.length) return;
+    setCopyingQcPhotos(true);
+    try {
+      const root = await ensureQcRoot();
+      if (!root) throw new Error('Не найден Диск');
+      const parentTask = selectedTask.parentId && selectedTask.parentId !== '0'
+        ? (projectTasks.find(t => String(t.id) === String(selectedTask.parentId)) || tasks.find(t => String(t.id) === String(selectedTask.parentId)))
+        : null;
+      const targetParent = stripAssemblyPrefix(parentTask?.title || selectedTask.title || '');
+      const targetProduct = parentTask ? extractProductName(selectedTask.title || '') : '';
+      const pFolder = await ensureSubfolder(root.ID, targetParent);
+      const prodFolder = targetProduct ? await ensureSubfolder(pFolder.ID, targetProduct) : null;
+      let totalCopied = 0;
+      for (const m of pendingCopyMatches) {
+        const destSnFolder = await ensureSubfolder((prodFolder || pFolder).ID, m.serialNumber);
+        let cCount = 0;
+        for (const f of m.photos) {
+          const cp = await window.b24.rest('disk.file.copyto', { id: f.ID, targetFolderId: destSnFolder.ID });
+          if (!cp?.error) cCount++;
+        }
+        totalCopied += cCount;
+        await window.b24.rest('task.commentitem.add', {
+          TASKID: selectedTask.id,
+          'FIELDS[POST_MESSAGE]': `ОТК · Скопированы фото для S/N ${m.serialNumber}\nИсточник: ${m.sourcePath}\nФайлов: ${cCount}`
+        });
+      }
+      setPendingCopyMatches([]);
+      showToast(`Скопировано фото ОТК: ${totalCopied}`);
+      openTask(selectedTask);
+    } catch (err: any) {
+      showToast(err?.message || 'Ошибка копирования фото');
+    } finally {
+      setCopyingQcPhotos(false);
+    }
   };
 
   const handleGenerateSerials = async () => {
@@ -1062,7 +1175,9 @@ export default function App() {
   };
 
   const uploadQcFiles = async () => {
-    if (!qcUploadParent.trim() || !qcUploadSerial.trim() || !qcPhotoGeneral.length || !qcPhotoKit.length) return;
+    const totalSelected = qcPhotoGeneral.length + qcPhotoKit.length + qcPhotoLabel.length + qcPhotoPack.length;
+    if (!qcUploadParent.trim() || !qcUploadSerial.trim()) return;
+    if (qcAllowSingle ? totalSelected === 0 : (!qcPhotoGeneral.length || !qcPhotoKit.length)) return;
     setQcUploading(true);
     try {
       const root = await ensureQcRoot();
@@ -1360,9 +1475,11 @@ export default function App() {
               <button className="btn sm primary" onClick={openProductsForSubtasks}>Подзадачи из товаров</button>
             )}
             <button className="btn sm" onClick={() => {
-              setQcUploadParent(stripAssemblyPrefix(parentTask?.title || selectedTask.title || ''));
+              const pTitle = parentTask?.title || selectedTask.title || '';
+              setQcUploadParent(stripAssemblyPrefix(pTitle));
               setQcUploadProduct(parentTask ? extractProductName(selectedTask.title || '') : '');
               setQcUploadSerial(serialItems[0]?.TITLE?.split('(')[0]?.trim() || '');
+              setQcAllowSingle(`${pTitle} ${selectedTask.title || ''}`.toLowerCase().includes('склад'));
               setShowQcUploadModal(true);
             }}>
               <Camera size={13} /> Фото ОТК
@@ -2268,17 +2385,57 @@ export default function App() {
           <div className="card modal col" onClick={e => e.stopPropagation()}>
             <h3>Загрузить фото ОТК</h3>
             <div className="muted">ОТК / {qcUploadParent || '...'} / {qcUploadProduct || '...'} / {qcUploadSerial || '...'}</div>
+            <label className="row" style={{ cursor: 'pointer', fontSize: 12.5 }}>
+              <input type="checkbox" checked={qcAllowSingle} onChange={e => setQcAllowSingle(e.target.checked)} />
+              Сборка на склад (можно загружать по 1 фото)
+            </label>
             <input className="input" placeholder="Заказ (родительская задача без «Сборка»)" value={qcUploadParent} onChange={e => setQcUploadParent(e.target.value)} />
             <input className="input" placeholder="Наименование товара" value={qcUploadProduct} onChange={e => setQcUploadProduct(e.target.value)} />
             <input className="input" placeholder="Серийный номер *" value={qcUploadSerial} onChange={e => setQcUploadSerial(e.target.value)} />
-            <label className="col" style={{ gap: 4 }}><span style={{ fontSize: 12.5, fontWeight: 600 }}>Общий вид * ({qcPhotoGeneral.length})</span><input type="file" accept="image/*" multiple onChange={e => setQcPhotoGeneral(Array.from(e.target.files || []))} /></label>
-            <label className="col" style={{ gap: 4 }}><span style={{ fontSize: 12.5, fontWeight: 600 }}>Комплектация * ({qcPhotoKit.length})</span><input type="file" accept="image/*" multiple onChange={e => setQcPhotoKit(Array.from(e.target.files || []))} /></label>
+            <label className="col" style={{ gap: 4 }}><span style={{ fontSize: 12.5, fontWeight: 600 }}>Общий вид {qcAllowSingle ? '' : '*'} ({qcPhotoGeneral.length})</span><input type="file" accept="image/*" multiple onChange={e => setQcPhotoGeneral(Array.from(e.target.files || []))} /></label>
+            <label className="col" style={{ gap: 4 }}><span style={{ fontSize: 12.5, fontWeight: 600 }}>Комплектация {qcAllowSingle ? '' : '*'} ({qcPhotoKit.length})</span><input type="file" accept="image/*" multiple onChange={e => setQcPhotoKit(Array.from(e.target.files || []))} /></label>
             <label className="col" style={{ gap: 4 }}><span style={{ fontSize: 12.5 }}>Шильдик / S/N ({qcPhotoLabel.length})</span><input type="file" accept="image/*" multiple onChange={e => setQcPhotoLabel(Array.from(e.target.files || []))} /></label>
             <label className="col" style={{ gap: 4 }}><span style={{ fontSize: 12.5 }}>Упаковка ({qcPhotoPack.length})</span><input type="file" accept="image/*" multiple onChange={e => setQcPhotoPack(Array.from(e.target.files || []))} /></label>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button className="btn" onClick={() => setShowQcUploadModal(false)} disabled={qcUploading}>Отмена</button>
-              <button className="btn primary" onClick={uploadQcFiles} disabled={qcUploading || !qcUploadParent.trim() || !qcUploadSerial.trim() || !qcPhotoGeneral.length || !qcPhotoKit.length}>
+              <button
+                className="btn primary"
+                onClick={uploadQcFiles}
+                disabled={
+                  qcUploading ||
+                  !qcUploadParent.trim() ||
+                  !qcUploadSerial.trim() ||
+                  (qcAllowSingle
+                    ? (qcPhotoGeneral.length + qcPhotoKit.length + qcPhotoLabel.length + qcPhotoPack.length === 0)
+                    : (!qcPhotoGeneral.length || !qcPhotoKit.length))
+                }
+              >
                 {qcUploading ? 'Загрузка…' : 'Загрузить на Диск'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingCopyMatches.length > 0 && (
+        <div className="modal-backdrop" onClick={() => !copyingQcPhotos && setPendingCopyMatches([])}>
+          <div className="card modal col" onClick={e => e.stopPropagation()}>
+            <h3>Найдены фото ОТК</h3>
+            <p className="muted" style={{ fontSize: 13 }}>
+              Для добавленных серийных номеров уже есть фото ОТК. Скопировать их в текущий заказ?
+            </p>
+            <div className="col" style={{ gap: 6 }}>
+              {pendingCopyMatches.map(m => (
+                <div key={m.serialNumber} style={{ background: 'var(--surface-muted)', padding: '8px 10px', borderRadius: 10, fontSize: 12.5 }}>
+                  <strong>{m.serialNumber}</strong> ({m.photos.length} фото){m.isFromStock ? ' [Склад]' : ''}
+                  <div className="muted">{m.sourcePath}</div>
+                </div>
+              ))}
+            </div>
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button className="btn" onClick={() => setPendingCopyMatches([])} disabled={copyingQcPhotos}>Не нужно</button>
+              <button className="btn primary" onClick={confirmCopyQcPhotos} disabled={copyingQcPhotos}>
+                {copyingQcPhotos ? 'Копирование…' : 'Скопировать'}
               </button>
             </div>
           </div>
