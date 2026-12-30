@@ -1878,17 +1878,28 @@ export default function App() {
                 const pid = String(sub.parentId);
                 (byParent[pid] ||= []).push(sub);
               });
+              const findPurchasesForOrder = (orderTitle: string) => {
+                const cleanOrder = stripAssemblyPrefix(orderTitle).toLowerCase();
+                const inv6 = extractInvoice6(cleanOrder);
+                if (cleanOrder.length < 3 && !inv6) return [];
+                return tasks.filter(t => {
+                  const tl = String(t.title || '').toLowerCase();
+                  if (!tl.includes('закупк')) return false;
+                  return (cleanOrder.length >= 4 && tl.includes(cleanOrder)) || (Boolean(inv6) && tl.includes(inv6!));
+                });
+              };
               const rows = projectTasks
                 .filter(t => (!t.parentId || String(t.parentId) === '0') && (byParent[String(t.id)]?.length || String(t.title || '').toLowerCase().includes('сборка')))
                 .map(order => {
                   const subs = (byParent[String(order.id)] || []).slice().sort((a, b) => String(a.deadline || '9999').localeCompare(String(b.deadline || '9999')));
                   const produced = subs.filter(isDone);
                   const inProg = subs.filter(s => !isDone(s));
+                  const purchaseTasks = findPurchasesForOrder(String(order.title || ''));
                   const fullyDone = subs.length > 0 ? inProg.length === 0 : String(order.status) === '5';
                   const dl = deadlineCountdown(order.deadline);
                   const overdueSub = inProg.some(s => deadlineCountdown(s.deadline)?.tone === 'red');
                   const isOverdue = !fullyDone && (dl?.tone === 'red' || overdueSub);
-                  return { order, produced, inProg, total: subs.length, fullyDone, dl, isOverdue };
+                  return { order, produced, inProg, purchaseTasks, total: subs.length, fullyDone, dl, isOverdue };
                 })
                 .sort((a, b) => Number(a.fullyDone) - Number(b.fullyDone) || String(a.order.deadline || '9999').localeCompare(String(b.order.deadline || '9999')));
 
@@ -1929,6 +1940,11 @@ export default function App() {
                             <div className="row wrap">
                               {orderSt && <span className="pill" style={getStageTone(orderSt.COLOR)}>{orderSt.TITLE}</span>}
                               {r.fullyDone ? <span className="pill green">Готово</span> : (r.dl && <span className={`pill ${r.dl.tone}`}>{r.dl.text}</span>)}
+                              {r.purchaseTasks.length > 0 && (
+                                <span className={`pill ${r.purchaseTasks.every((p: any) => String(p.status) === '5') ? 'green' : 'amber'}`}>
+                                  Закупка: {r.purchaseTasks.length}
+                                </span>
+                              )}
                               <span className="pill">{r.produced.length} / {r.total} ({pct}%)</span>
                             </div>
                           </div>
@@ -1950,6 +1966,25 @@ export default function App() {
                                       {st && <span className="pill" style={getStageTone(st.COLOR)}>{st.TITLE}</span>}
                                       {sub.deadline && <span className="muted">{fmtDate(sub.deadline)}</span>}
                                       {dl && <span className={`pill ${dl.tone}`}>{dl.text}</span>}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                          {r.purchaseTasks.length > 0 && (
+                            <div className="col" style={{ gap: 4 }}>
+                              <strong style={{ fontSize: 12, color: '#4f46e5' }}>Закупка комплектующих ({r.purchaseTasks.length})</strong>
+                              {r.purchaseTasks.map((pt: any) => {
+                                const pDone = String(pt.status) === '5';
+                                const pDl = !pDone ? deadlineCountdown(pt.deadline) : null;
+                                return (
+                                  <div key={pt.id} className="row between wrap clickable" style={{ background: pDone ? 'rgba(16,185,129,0.1)' : 'rgba(79,70,229,0.08)', padding: '6px 10px', borderRadius: 9, fontSize: 12.5 }} onClick={() => openTask(pt)}>
+                                    <span>{pDone ? '✓ ' : '🛒 '}{pt.title}</span>
+                                    <div className="row wrap">
+                                      <span className="muted">#{pt.id}</span>
+                                      <span className={`pill ${pDone ? 'green' : 'amber'}`}>{pDone ? 'Завершено' : 'В работе'}</span>
+                                      {pDl && <span className={`pill ${pDl.tone}`}>{pDl.text}</span>}
                                     </div>
                                   </div>
                                 );
