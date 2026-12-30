@@ -250,7 +250,9 @@ export default function App() {
   const [projectStages, setProjectStages] = useState<any[]>([]);
   const [projectStageFilter, setProjectStageFilter] = useState<string | null>(null);
   const [projectHideCompleted, setProjectHideCompleted] = useState(true);
-  const [prodMode, setProdMode] = useState<'assembler' | 'coordinator' | 'all'>('assembler');
+  const [prodMode, setProdMode] = useState<'assembler' | 'coordinator' | 'all' | 'summary'>('assembler');
+  const [summaryFilter, setSummaryFilter] = useState<'active' | 'all' | 'overdue'>('active');
+  const [summarySearch, setSummarySearch] = useState('');
 
   // Storekeeper
   const [storeMode, setStoreMode] = useState<'receive' | 'ship'>('receive');
@@ -1861,10 +1863,120 @@ export default function App() {
               <button className="btn" onClick={() => selectedProject && openProject(selectedProject)}><RefreshCw size={15} /></button>
             </div>
             <div className="row wrap">
-              {([['assembler', 'Сборщик'], ['coordinator', 'Координатор (1С)'], ['all', 'Все подзадачи']] as const).map(([m, l]) => (
+              {([['assembler', 'Сборщик'], ['coordinator', 'Координатор (1С)'], ['all', 'Все подзадачи'], ['summary', 'Сводка по заказам']] as const).map(([m, l]) => (
                 <button key={m} className={`chip ${prodMode === m ? 'active' : ''}`} onClick={() => setProdMode(m)}>{l}</button>
               ))}
             </div>
+            {prodMode === 'summary' ? (() => {
+              const isDone = (t: any) => {
+                if (String(t.status) === '5') return true;
+                const st = projectStages.find(s => String(s.ID) === String(t.stageId));
+                return /сделан|готов|завершен|завершён/i.test(String(st?.TITLE || ''));
+              };
+              const byParent: Record<string, any[]> = {};
+              projectTasks.filter(t => t.parentId && String(t.parentId) !== '0').forEach(sub => {
+                const pid = String(sub.parentId);
+                (byParent[pid] ||= []).push(sub);
+              });
+              const rows = projectTasks
+                .filter(t => (!t.parentId || String(t.parentId) === '0') && (byParent[String(t.id)]?.length || String(t.title || '').toLowerCase().includes('сборка')))
+                .map(order => {
+                  const subs = (byParent[String(order.id)] || []).slice().sort((a, b) => String(a.deadline || '9999').localeCompare(String(b.deadline || '9999')));
+                  const produced = subs.filter(isDone);
+                  const inProg = subs.filter(s => !isDone(s));
+                  const fullyDone = subs.length > 0 ? inProg.length === 0 : String(order.status) === '5';
+                  const dl = deadlineCountdown(order.deadline);
+                  const overdueSub = inProg.some(s => deadlineCountdown(s.deadline)?.tone === 'red');
+                  const isOverdue = !fullyDone && (dl?.tone === 'red' || overdueSub);
+                  return { order, produced, inProg, total: subs.length, fullyDone, dl, isOverdue };
+                })
+                .sort((a, b) => Number(a.fullyDone) - Number(b.fullyDone) || String(a.order.deadline || '9999').localeCompare(String(b.order.deadline || '9999')));
+
+              const kpiActive = rows.filter(r => !r.fullyDone).length;
+              const kpiProduced = rows.reduce((s, r) => s + r.produced.length, 0);
+              const kpiInProg = rows.reduce((s, r) => s + r.inProg.length, 0);
+              const kpiOverdue = rows.filter(r => r.isOverdue).length;
+              const q = summarySearch.trim().toLowerCase();
+              const visible = rows
+                .filter(r => summaryFilter === 'all' ? true : summaryFilter === 'overdue' ? r.isOverdue : !r.fullyDone)
+                .filter(r => !q || String(r.order.title || '').toLowerCase().includes(q) || String(r.order.id).includes(q) || [...r.inProg, ...r.produced].some(s => String(s.title || '').toLowerCase().includes(q)));
+
+              return (
+                <div className="col" style={{ gap: 12 }}>
+                  <div className="grid-cards">
+                    <div className="card col" style={{ gap: 2 }}><span className="muted">Заказов в работе</span><strong style={{ fontSize: 22 }}>{kpiActive}</strong></div>
+                    <div className="card col" style={{ gap: 2 }}><span className="muted">Позиций произведено</span><strong style={{ fontSize: 22, color: '#059669' }}>{kpiProduced}</strong></div>
+                    <div className="card col" style={{ gap: 2 }}><span className="muted">В производстве</span><strong style={{ fontSize: 22, color: '#d97706' }}>{kpiInProg}</strong></div>
+                    <div className="card col" style={{ gap: 2 }}><span className="muted">Просрочено</span><strong style={{ fontSize: 22, color: '#dc2626' }}>{kpiOverdue}</strong></div>
+                  </div>
+                  <div className="row wrap">
+                    <input className="input" style={{ maxWidth: 320 }} placeholder="Поиск по заказу, позиции или #ID..." value={summarySearch} onChange={e => setSummarySearch(e.target.value)} />
+                    <button className={`chip ${summaryFilter === 'active' ? 'active' : ''}`} onClick={() => setSummaryFilter('active')}>В работе ({kpiActive})</button>
+                    <button className={`chip ${summaryFilter === 'all' ? 'active' : ''}`} onClick={() => setSummaryFilter('all')}>Все ({rows.length})</button>
+                    <button className={`chip ${summaryFilter === 'overdue' ? 'active' : ''}`} onClick={() => setSummaryFilter('overdue')}>Просроченные ({kpiOverdue})</button>
+                  </div>
+                  <div className="col" style={{ gap: 10 }}>
+                    {visible.map(r => {
+                      const pct = r.total ? Math.round((r.produced.length / r.total) * 100) : (r.fullyDone ? 100 : 0);
+                      const orderSt = projectStages.find(s => String(s.ID) === String(r.order.stageId));
+                      return (
+                        <div key={r.order.id} className="card col" style={{ gap: 8 }}>
+                          <div className="row between wrap">
+                            <div className="col" style={{ gap: 2 }}>
+                              <strong style={{ fontSize: 15 }}>{r.order.title}</strong>
+                              <span className="muted">#{r.order.id}{r.order.deadline ? ` · Срок: ${fmtDate(r.order.deadline)}` : ''}</span>
+                            </div>
+                            <div className="row wrap">
+                              {orderSt && <span className="pill" style={getStageTone(orderSt.COLOR)}>{orderSt.TITLE}</span>}
+                              {r.fullyDone ? <span className="pill green">Готово</span> : (r.dl && <span className={`pill ${r.dl.tone}`}>{r.dl.text}</span>)}
+                              <span className="pill">{r.produced.length} / {r.total} ({pct}%)</span>
+                            </div>
+                          </div>
+                          {r.total > 0 && (
+                            <div style={{ height: 7, background: 'var(--surface-muted)', borderRadius: 99, overflow: 'hidden' }}>
+                              <div style={{ height: '100%', width: `${pct}%`, background: r.fullyDone ? '#10b981' : 'var(--primary)' }} />
+                            </div>
+                          )}
+                          {r.inProg.length > 0 && (
+                            <div className="col" style={{ gap: 4 }}>
+                              <strong style={{ fontSize: 12, color: '#d97706' }}>В производстве ({r.inProg.length})</strong>
+                              {r.inProg.map(sub => {
+                                const st = projectStages.find(s => String(s.ID) === String(sub.stageId));
+                                const dl = deadlineCountdown(sub.deadline);
+                                return (
+                                  <div key={sub.id} className="row between wrap clickable" style={{ background: 'var(--surface-muted)', padding: '6px 10px', borderRadius: 9, fontSize: 12.5 }} onClick={() => openTask(sub)}>
+                                    <span>{sub.title}</span>
+                                    <div className="row wrap">
+                                      {st && <span className="pill" style={getStageTone(st.COLOR)}>{st.TITLE}</span>}
+                                      {sub.deadline && <span className="muted">{fmtDate(sub.deadline)}</span>}
+                                      {dl && <span className={`pill ${dl.tone}`}>{dl.text}</span>}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                          {r.produced.length > 0 && (
+                            <div className="col" style={{ gap: 4 }}>
+                              <strong style={{ fontSize: 12, color: '#059669' }}>Произведено ({r.produced.length})</strong>
+                              {r.produced.map(sub => {
+                                const st = projectStages.find(s => String(s.ID) === String(sub.stageId));
+                                return (
+                                  <div key={sub.id} className="row between wrap clickable" style={{ background: 'rgba(16,185,129,0.1)', padding: '6px 10px', borderRadius: 9, fontSize: 12.5 }} onClick={() => openTask(sub)}>
+                                    <span>✓ {sub.title}</span>
+                                    {st && <span className="pill green">{st.TITLE}</span>}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })() : (
             <div className={selectedTask ? 'split' : 'grid-cards'}>
               <div className="col">
                 {prodTasks.map(t => {
@@ -1901,6 +2013,7 @@ export default function App() {
               </div>
               {renderTaskDetailPanel()}
             </div>
+            )}
           </div>
         )}
 
