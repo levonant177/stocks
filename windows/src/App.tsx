@@ -251,6 +251,7 @@ export default function App() {
   const [projectStageFilter, setProjectStageFilter] = useState<string | null>(null);
   const [projectHideCompleted, setProjectHideCompleted] = useState(true);
   const [prodMode, setProdMode] = useState<'assembler' | 'coordinator' | 'all' | 'summary'>('assembler');
+  const [prodScope, setProdScope] = useState<'all' | 'orders' | 'stock'>('all');
   const [summaryFilter, setSummaryFilter] = useState<'active' | 'all' | 'overdue'>('active');
   const [summarySearch, setSummarySearch] = useState('');
 
@@ -275,6 +276,7 @@ export default function App() {
 
   // QC / Disk
   const [qcRootName, setQcRootName] = useState<'ОТК' | 'Отгрузки'>('ОТК');
+  const [qcScope, setQcScope] = useState<'all' | 'orders' | 'stock'>('all');
   const [qcRoot, setQcRoot] = useState<any>(null);
   const [qcStack, setQcStack] = useState<any[]>([]);
   const [qcFolders, setQcFolders] = useState<any[]>([]);
@@ -1867,6 +1869,11 @@ export default function App() {
                 <button key={m} className={`chip ${prodMode === m ? 'active' : ''}`} onClick={() => setProdMode(m)}>{l}</button>
               ))}
             </div>
+            <div className="row wrap">
+              {([['all', 'Все направления'], ['orders', 'Под заказы'], ['stock', 'Под склад']] as const).map(([s, l]) => (
+                <button key={s} className={`chip ${prodScope === s ? 'active' : ''}`} onClick={() => setProdScope(s)}>{l}</button>
+              ))}
+            </div>
             {prodMode === 'summary' ? (() => {
               const isDone = (t: any) => {
                 if (String(t.status) === '5') return true;
@@ -1899,8 +1906,10 @@ export default function App() {
                   const dl = deadlineCountdown(order.deadline);
                   const overdueSub = inProg.some(s => deadlineCountdown(s.deadline)?.tone === 'red');
                   const isOverdue = !fullyDone && (dl?.tone === 'red' || overdueSub);
-                  return { order, produced, inProg, purchaseTasks, total: subs.length, fullyDone, dl, isOverdue };
+                  const isStock = String(order.title || '').toLowerCase().includes('склад');
+                  return { order, produced, inProg, purchaseTasks, total: subs.length, fullyDone, dl, isOverdue, isStock };
                 })
+                .filter(r => prodScope === 'all' ? true : prodScope === 'stock' ? r.isStock : !r.isStock)
                 .sort((a, b) => Number(a.fullyDone) - Number(b.fullyDone) || String(a.order.deadline || '9999').localeCompare(String(b.order.deadline || '9999')));
 
               const kpiActive = rows.filter(r => !r.fullyDone).length;
@@ -1938,6 +1947,7 @@ export default function App() {
                               <span className="muted">#{r.order.id}{r.order.deadline ? ` · Срок: ${fmtDate(r.order.deadline)}` : ''}</span>
                             </div>
                             <div className="row wrap">
+                              {r.isStock && <span className="pill amber">Склад</span>}
                               {orderSt && <span className="pill" style={getStageTone(orderSt.COLOR)}>{orderSt.TITLE}</span>}
                               {r.fullyDone ? <span className="pill green">Готово</span> : (r.dl && <span className={`pill ${r.dl.tone}`}>{r.dl.text}</span>)}
                               {r.purchaseTasks.length > 0 && (
@@ -2014,15 +2024,24 @@ export default function App() {
             })() : (
             <div className={selectedTask ? 'split' : 'grid-cards'}>
               <div className="col">
-                {prodTasks.map(t => {
+                {prodTasks.filter(t => {
+                  if (prodScope === 'all') return true;
+                  const pTitle = String(knownTasksById[String(t.parentId)]?.title || '');
+                  const isSt = `${t.title || ''} ${pTitle}`.toLowerCase().includes('склад');
+                  return prodScope === 'stock' ? isSt : !isSt;
+                }).map(t => {
                   const st = projectStages.find(s => String(s.ID) === String(t.stageId));
                   const dl = deadlineCountdown(t.deadline);
                   const t1c = projectStages.find(s => /отчет|отчёт|1с|1c/i.test(String(s.TITLE || '')));
                   const tDone = projectStages.find(s => /сделан/i.test(String(s.TITLE || '')));
+                  const isStTask = `${t.title || ''} ${knownTasksById[String(t.parentId)]?.title || ''}`.toLowerCase().includes('склад');
                   return (
                     <div key={t.id} className={`card clickable col ${selectedTask?.id === t.id ? 'selected' : ''}`} onClick={() => openTask(t)}>
                       <div className="row between">
-                        {st && <span className="pill" style={getStageTone(st.COLOR)}>{st.TITLE}</span>}
+                        <div className="row">
+                          {isStTask && <span className="pill amber">Склад</span>}
+                          {st && <span className="pill" style={getStageTone(st.COLOR)}>{st.TITLE}</span>}
+                        </div>
                         <span className="muted">#{t.id}</span>
                       </div>
                       <strong style={{ fontSize: 14 }}>{t.title}</strong>
@@ -2111,9 +2130,25 @@ export default function App() {
                 <button className="btn" onClick={() => loadQcFolder(qcStack)}><RefreshCw size={15} /></button>
               </div>
             </div>
-            <input className="input" style={{ maxWidth: 360 }} placeholder="Фильтр папок и файлов..." value={qcSearch} onChange={e => setQcSearch(e.target.value)} />
+            <div className="row wrap">
+              <input className="input" style={{ maxWidth: 360 }} placeholder="Фильтр папок и файлов..." value={qcSearch} onChange={e => setQcSearch(e.target.value)} />
+              {qcRootName === 'ОТК' && qcStack.length === 0 && (
+                <>
+                  <button className={`chip ${qcScope === 'all' ? 'active' : ''}`} onClick={() => setQcScope('all')}>Все</button>
+                  <button className={`chip ${qcScope === 'orders' ? 'active' : ''}`} onClick={() => setQcScope('orders')}>Под заказы</button>
+                  <button className={`chip ${qcScope === 'stock' ? 'active' : ''}`} onClick={() => setQcScope('stock')}>Под склад</button>
+                </>
+              )}
+            </div>
             <div className="grid-cards">
-              {qcFolders.filter(f => !qcSearch || String(f.NAME).toLowerCase().includes(qcSearch.toLowerCase())).map(f => (
+              {qcFolders
+                .filter(f => !qcSearch || String(f.NAME).toLowerCase().includes(qcSearch.toLowerCase()))
+                .filter(f => {
+                  if (qcRootName !== 'ОТК' || qcStack.length > 0 || qcScope === 'all') return true;
+                  const isSt = String(f.NAME || '').toLowerCase().includes('склад');
+                  return qcScope === 'stock' ? isSt : !isSt;
+                })
+                .map(f => (
                 <div key={f.ID} className="card clickable row" onClick={() => loadQcFolder([...qcStack, f])}>
                   <Folder size={18} color="var(--primary)" />
                   <div className="col" style={{ gap: 2 }}>
