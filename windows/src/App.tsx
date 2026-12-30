@@ -272,6 +272,7 @@ export default function App() {
   });
 
   // QC / Disk
+  const [qcRootName, setQcRootName] = useState<'ОТК' | 'Отгрузки'>('ОТК');
   const [qcRoot, setQcRoot] = useState<any>(null);
   const [qcStack, setQcStack] = useState<any[]>([]);
   const [qcFolders, setQcFolders] = useState<any[]>([]);
@@ -1152,9 +1153,13 @@ export default function App() {
     await runTaskAction(selectedTask.id, 'complete', `Отмечено «Отгружено»${commentStatus}`);
   };
 
-  const loadQcFolder = async (stack: any[]) => {
+  const loadQcFolder = async (stack: any[], rootNameOverride?: 'ОТК' | 'Отгрузки') => {
     setLoading(true);
-    const root = await ensureQcRoot();
+    const activeName = rootNameOverride || qcRootName;
+    if (rootNameOverride && rootNameOverride !== qcRootName) setQcRootName(rootNameOverride);
+    const root = activeName === 'ОТК'
+      ? await ensureQcRoot()
+      : await ensureNamedRootFolder(activeName);
     if (!root) { setLoading(false); return; }
     const target = stack.length ? stack[stack.length - 1] : root;
     const res = await window.b24.rest('disk.folder.getchildren', { id: target.ID });
@@ -1902,9 +1907,14 @@ export default function App() {
         {/* ---- STOREKEEPER ---- */}
         {section === 'storekeeper' && (
           <div className="col" style={{ gap: 12 }}>
-            <div className="row between">
+            <div className="row between wrap">
               <h2>Кладовщик ({storeTasks.length})</h2>
-              <button className="btn" onClick={loadTasks}><RefreshCw size={15} /></button>
+              <div className="row">
+                <button className="btn" onClick={() => { setSection('qc'); loadQcFolder([], 'Отгрузки'); }}>
+                  <Camera size={14} /> Фото склада
+                </button>
+                <button className="btn" onClick={loadTasks}><RefreshCw size={15} /></button>
+              </div>
             </div>
             <div className="row wrap">
               <input className="input" style={{ maxWidth: 300 }} placeholder="Поиск..." value={storeSearch} onChange={e => setStoreSearch(e.target.value)} />
@@ -1935,17 +1945,21 @@ export default function App() {
           <div className="col" style={{ gap: 12 }}>
             <div className="row between wrap">
               <div>
-                <h2>Фото ОТК</h2>
-                <div className="muted">{['ОТК', ...qcStack.map(f => f.NAME)].join(' / ')}</div>
+                <h2>{qcRootName === 'Отгрузки' ? 'Фото склада / Отгрузки' : 'Фото ОТК'}</h2>
+                <div className="muted">{[qcRootName, ...qcStack.map(f => f.NAME)].join(' / ')}</div>
               </div>
-              <div className="row">
+              <div className="row wrap">
+                <button className={`chip ${qcRootName === 'ОТК' ? 'active' : ''}`} onClick={() => loadQcFolder([], 'ОТК')}>ОТК</button>
+                <button className={`chip ${qcRootName === 'Отгрузки' ? 'active' : ''}`} onClick={() => loadQcFolder([], 'Отгрузки')}>Склад / Отгрузки</button>
                 {qcStack.length > 0 && <button className="btn" onClick={() => loadQcFolder(qcStack.slice(0, -1))}>← Назад</button>}
-                <button className="btn primary" onClick={() => {
-                  setQcUploadParent(qcStack[0]?.NAME || '');
-                  setQcUploadProduct(qcStack[1]?.NAME || '');
-                  setQcUploadSerial(qcStack[2]?.NAME || '');
-                  setShowQcUploadModal(true);
-                }}><Camera size={14} /> Загрузить фото ОТК</button>
+                {qcRootName === 'ОТК' && (
+                  <button className="btn primary" onClick={() => {
+                    setQcUploadParent(qcStack[0]?.NAME || '');
+                    setQcUploadProduct(qcStack[1]?.NAME || '');
+                    setQcUploadSerial(qcStack[2]?.NAME || '');
+                    setShowQcUploadModal(true);
+                  }}><Camera size={14} /> Загрузить фото ОТК</button>
+                )}
                 <button className="btn" onClick={() => loadQcFolder(qcStack)}><RefreshCw size={15} /></button>
               </div>
             </div>
