@@ -1885,14 +1885,36 @@ export default function App() {
                 const pid = String(sub.parentId);
                 (byParent[pid] ||= []).push(sub);
               });
-              const findPurchasesForOrder = (orderTitle: string) => {
-                const cleanOrder = stripAssemblyPrefix(orderTitle).toLowerCase();
+              const hasExactDigits = (text: string, digits: string) =>
+                Boolean(digits) && new RegExp(`(?<!\\d)${digits.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\d)`).test(text);
+              const extractFrDigits = (text: string) =>
+                text.match(/(?:^|[^а-яa-z0-9])фр[-\s]?(\d{2,6})(?!\d)/i)?.[1] || null;
+              const matchesFr = (text: string, frDigits: string | null) =>
+                Boolean(frDigits) && new RegExp(`(?:^|[^а-яa-z0-9])фр[-\\s]?${frDigits!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\d)`, 'i').test(text);
+              const findPurchasesForOrder = (order: any) => {
+                const cleanOrder = stripAssemblyPrefix(String(order.title || '')).toLowerCase();
                 const inv6 = extractInvoice6(cleanOrder);
-                if (cleanOrder.length < 3 && !inv6) return [];
+                const frDigits = extractFrDigits(cleanOrder);
+                const trailingDealId = cleanOrder.match(/(?<!\d)(\d{4,6})\s*$/)?.[1] || null;
+                const orderBinds: string[] = Array.isArray(order.ufCrmTask) ? order.ufCrmTask : [];
+                const dealIds = new Set<string>(
+                  orderBinds.filter(b => b.startsWith('D_')).map(b => b.slice(2))
+                );
+                if (trailingDealId) dealIds.add(trailingDealId);
+                if (cleanOrder.length < 3 && !inv6 && !frDigits && dealIds.size === 0) return [];
                 return tasks.filter(t => {
                   const tl = String(t.title || '').toLowerCase();
                   if (!tl.includes('закупк')) return false;
-                  return (cleanOrder.length >= 4 && tl.includes(cleanOrder)) || (Boolean(inv6) && tl.includes(inv6!));
+                  const tBinds: string[] = Array.isArray(t.ufCrmTask) ? t.ufCrmTask : [];
+                  const boundSame = Array.from(dealIds).some(id => tBinds.includes(`D_${id}`));
+                  const matchesDealId = Array.from(dealIds).some(id => hasExactDigits(tl, id));
+                  return (
+                    boundSame ||
+                    (cleanOrder.length >= 4 && tl.includes(cleanOrder)) ||
+                    (Boolean(inv6) && tl.includes(inv6!)) ||
+                    matchesFr(tl, frDigits) ||
+                    matchesDealId
+                  );
                 });
               };
               const rows = projectTasks
@@ -1901,7 +1923,7 @@ export default function App() {
                   const subs = (byParent[String(order.id)] || []).slice().sort((a, b) => String(a.deadline || '9999').localeCompare(String(b.deadline || '9999')));
                   const produced = subs.filter(isDone);
                   const inProg = subs.filter(s => !isDone(s));
-                  const purchaseTasks = findPurchasesForOrder(String(order.title || ''));
+                  const purchaseTasks = findPurchasesForOrder(order);
                   const fullyDone = subs.length > 0 ? inProg.length === 0 : String(order.status) === '5';
                   const dl = deadlineCountdown(order.deadline);
                   const overdueSub = inProg.some(s => deadlineCountdown(s.deadline)?.tone === 'red');
@@ -2464,15 +2486,25 @@ export default function App() {
       {selectedDeal && (() => {
         const dealTitleLow = String(selectedDeal.TITLE || '').trim().toLowerCase();
         const dealInv6 = extractInvoice6(dealTitleLow);
+        const dealIdStr = String(selectedDeal.ID || '');
+        const dealFrDigits = dealTitleLow.match(/(?:^|[^а-яa-z0-9])фр[-\s]?(\d{2,6})(?!\d)/i)?.[1] || null;
+        const dealIdRe = dealIdStr ? new RegExp(`(?<!\\d)${dealIdStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\d)`) : null;
+        const dealFrRe = dealFrDigits ? new RegExp(`(?:^|[^а-яa-z0-9])фр[-\\s]?${dealFrDigits.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\d)`, 'i') : null;
         const allKnown = Array.from(new Map([...tasks, ...projectTasks].map(t => [String(t.id), t])).values());
         const parentIds = new Set(
           allKnown
             .filter(t => {
               if (t.parentId && String(t.parentId) !== '0') return false;
               const binds: string[] = Array.isArray(t.ufCrmTask) ? t.ufCrmTask : [];
-              const bound = binds.includes(`D_${selectedDeal.ID}`);
+              const bound = binds.includes(`D_${dealIdStr}`);
               const tl = String(t.title || '').toLowerCase();
-              return bound || (dealTitleLow.length >= 4 && tl.includes(dealTitleLow)) || (Boolean(dealInv6) && tl.includes(dealInv6!));
+              return (
+                bound ||
+                (dealTitleLow.length >= 4 && tl.includes(dealTitleLow)) ||
+                (Boolean(dealInv6) && tl.includes(dealInv6!)) ||
+                Boolean(dealFrRe?.test(tl)) ||
+                Boolean(dealIdRe?.test(tl))
+              );
             })
             .map(t => String(t.id))
         );
@@ -2480,12 +2512,19 @@ export default function App() {
           const tl = String(t.title || '').toLowerCase();
           if (tl.includes('закупк') || tl.includes('получен') || tl.includes('отгруз')) return false;
           const binds: string[] = Array.isArray(t.ufCrmTask) ? t.ufCrmTask : [];
-          return parentIds.has(String(t.parentId)) || (t.parentId && String(t.parentId) !== '0' && binds.includes(`D_${selectedDeal.ID}`));
+          return parentIds.has(String(t.parentId)) || (t.parentId && String(t.parentId) !== '0' && binds.includes(`D_${dealIdStr}`));
         });
         const dealPurchases = allKnown.filter(t => {
           const tl = String(t.title || '').toLowerCase();
           if (!tl.includes('закупк')) return false;
-          return (dealTitleLow.length >= 4 && tl.includes(dealTitleLow)) || (Boolean(dealInv6) && tl.includes(dealInv6!));
+          const binds: string[] = Array.isArray(t.ufCrmTask) ? t.ufCrmTask : [];
+          return (
+            binds.includes(`D_${dealIdStr}`) ||
+            (dealTitleLow.length >= 4 && tl.includes(dealTitleLow)) ||
+            (Boolean(dealInv6) && tl.includes(dealInv6!)) ||
+            Boolean(dealFrRe?.test(tl)) ||
+            Boolean(dealIdRe?.test(tl))
+          );
         });
         return (
         <div className="modal-backdrop" onClick={() => setSelectedDeal(null)}>
