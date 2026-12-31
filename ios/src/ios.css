@@ -1,0 +1,61 @@
+/* Mobile & iPhone safe-area adaptations */
+html, body, #root {
+  height: 100%;
+  overflow: hidden;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.app-shell {
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  flex-direction: column !important;
+}
+
+.sidebar {
+  display: none !important;
+}
+
+.topbar {
+  overflow-x: auto;
+  flex-wrap: nowrap !important;
+  -webkit-overflow-scrolling: touch;
+  padding: 8px 12px !important;
+}
+
+.main-area {
+  padding: 12px 12px calc(76px + env(safe-area-inset-bottom)) 12px !important;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.split {
+  grid-template-columns: 1fr !important;
+}
+
+.grid-cards {
+  grid-template-columns: 1fr !important;
+}
+
+.modal {
+  width: calc(100vw - 20px) !important;
+  max-width: 520px !important;
+  max-height: 88vh !important;
+  overflow-y: auto;
+}
+
+.dock-bottom {
+  display: flex !important;
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 8px 10px calc(10px + env(safe-area-inset-bottom)) 10px !important;
+  gap: 6px;
+  z-index: 40;
+}
+
+.input, .textarea, .btn {
+  font-size: 16px !important; /* Prevents iOS Safari auto-zoom on focus */
+}
