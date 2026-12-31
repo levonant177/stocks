@@ -1,7 +1,7 @@
 {
   "name": "bitrix24-tasks-desktop",
   "productName": "Bitrix24 Tasks",
-  "version": "2.8.1",
+  "version": "2.8.2",
   "description": "Нативное Windows-приложение для Битрикс24 Cloud: Задачи, Проекты, Сборщик, Кладовщик, ОТК, CRM и Отчёты",
   "main": "electron/main.cjs",
   "scripts": {
