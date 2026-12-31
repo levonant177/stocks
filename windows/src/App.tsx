@@ -2461,7 +2461,33 @@ export default function App() {
         );
       })()}
 
-      {selectedDeal && (
+      {selectedDeal && (() => {
+        const dealTitleLow = String(selectedDeal.TITLE || '').trim().toLowerCase();
+        const dealInv6 = extractInvoice6(dealTitleLow);
+        const allKnown = Array.from(new Map([...tasks, ...projectTasks].map(t => [String(t.id), t])).values());
+        const parentIds = new Set(
+          allKnown
+            .filter(t => {
+              if (t.parentId && String(t.parentId) !== '0') return false;
+              const binds: string[] = Array.isArray(t.ufCrmTask) ? t.ufCrmTask : [];
+              const bound = binds.includes(`D_${selectedDeal.ID}`);
+              const tl = String(t.title || '').toLowerCase();
+              return bound || (dealTitleLow.length >= 4 && tl.includes(dealTitleLow)) || (Boolean(dealInv6) && tl.includes(dealInv6!));
+            })
+            .map(t => String(t.id))
+        );
+        const prodSubs = allKnown.filter(t => {
+          const tl = String(t.title || '').toLowerCase();
+          if (tl.includes('закупк') || tl.includes('получен') || tl.includes('отгруз')) return false;
+          const binds: string[] = Array.isArray(t.ufCrmTask) ? t.ufCrmTask : [];
+          return parentIds.has(String(t.parentId)) || (t.parentId && String(t.parentId) !== '0' && binds.includes(`D_${selectedDeal.ID}`));
+        });
+        const dealPurchases = allKnown.filter(t => {
+          const tl = String(t.title || '').toLowerCase();
+          if (!tl.includes('закупк')) return false;
+          return (dealTitleLow.length >= 4 && tl.includes(dealTitleLow)) || (Boolean(dealInv6) && tl.includes(dealInv6!));
+        });
+        return (
         <div className="modal-backdrop" onClick={() => setSelectedDeal(null)}>
           <div className="card modal col" onClick={e => e.stopPropagation()}>
             <div className="row between"><h3>{selectedDeal.TITLE}</h3><button className="btn sm" onClick={() => setSelectedDeal(null)}>Закрыть</button></div>
@@ -2469,12 +2495,46 @@ export default function App() {
             <strong style={{ fontSize: 13 }}>Состав оборудования / товаров ({selectedDealProducts.length})</strong>
             {selectedDealProducts.length === 0 ? <span className="muted">Товаров нет</span> : (
               <div className="col" style={{ gap: 6 }}>
-                {selectedDealProducts.map((p: any, i: number) => (
-                  <div key={i} className="row between" style={{ background: 'var(--surface-muted)', padding: '7px 10px', borderRadius: 10, fontSize: 13 }}>
-                    <span>{p.PRODUCT_NAME}</span>
-                    <strong>{p.QUANTITY} {p.MEASURE_NAME || 'шт.'}</strong>
-                  </div>
-                ))}
+                {selectedDealProducts.map((p: any, i: number) => {
+                  const pLow = String(p.PRODUCT_NAME || '').trim().toLowerCase();
+                  const sub = pLow.length >= 3 ? prodSubs.find(s => String(s.title || '').toLowerCase().includes(pLow)) : null;
+                  const st = sub ? (stagesCache[String(sub.groupId)] || projectStages).find(x => String(x.ID) === String(sub.stageId)) : null;
+                  const isDone = sub && (String(sub.status) === '5' || /сделан|готов|завершен/i.test(String(st?.TITLE || '')));
+                  return (
+                    <div key={i} className="col" style={{ background: 'var(--surface-muted)', padding: '7px 10px', borderRadius: 10, fontSize: 13, gap: 4 }}>
+                      <div className="row between">
+                        <span>{p.PRODUCT_NAME}</span>
+                        <strong>{p.QUANTITY} {p.MEASURE_NAME || 'шт.'}</strong>
+                      </div>
+                      {sub ? (
+                        <button
+                          className={`pill ${isDone ? 'green' : 'amber'}`}
+                          style={{ alignSelf: 'flex-start', cursor: 'pointer', border: 'none' }}
+                          onClick={() => { setSelectedDeal(null); setSection('tasks'); openTask(sub); }}
+                        >
+                          {isDone ? '✓ Произведено' : `В производстве${st ? ` · ${st.TITLE}` : ''}`}
+                        </button>
+                      ) : (
+                        <span className="pill" style={{ alignSelf: 'flex-start' }}>Не в производстве</span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            <div className="divider" />
+            <strong style={{ fontSize: 13 }}>Закупки по сделке ({dealPurchases.length})</strong>
+            {dealPurchases.length === 0 ? <span className="muted" style={{ fontSize: 12 }}>Задач на закупку по этой сделке не найдено</span> : (
+              <div className="col" style={{ gap: 6 }}>
+                {dealPurchases.map(pt => {
+                  const pDone = String(pt.status) === '5';
+                  return (
+                    <div key={pt.id} className="row between clickable" style={{ background: 'var(--surface-muted)', padding: '7px 10px', borderRadius: 10, fontSize: 12.5 }} onClick={() => { setSelectedDeal(null); setSection('tasks'); openTask(pt); }}>
+                      <span>{pt.title} (#{pt.id})</span>
+                      <span className={`pill ${pDone ? 'green' : 'amber'}`}>{pDone ? 'Завершено' : 'В работе'}</span>
+                    </div>
+                  );
+                })}
               </div>
             )}
             <div className="divider" />
@@ -2489,7 +2549,8 @@ export default function App() {
             ))}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {showShipPhotoModal && selectedTask && (
         <div className="modal-backdrop" onClick={() => !shipUploading && setShowShipPhotoModal(false)}>
