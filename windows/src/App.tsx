@@ -1449,6 +1449,9 @@ export default function App() {
     const hasPoa = poaHits.length > 0 || poaFileHits.length > 0;
     const stList = stagesCache[String(selectedTask.groupId)] || projectStages;
     const curStage = stList.find(s => String(s.ID) === String(selectedTask.stageId));
+    const curStageLow = String(curStage?.TITLE || '').trim().toLowerCase();
+    const isMaterialsStage = curStageLow === 'заказ материалов' || (curStageLow.includes('заказ') && curStageLow.includes('материал'));
+    const gorbatovStage = stList.find(s => /горбатов|гобатов/i.test(String(s.TITLE || '')));
 
     return (
       <div className="card col" style={{ maxHeight: '82vh', overflowY: 'auto' }}>
@@ -1482,6 +1485,11 @@ export default function App() {
             {String(selectedTask.status) === '5' && <button className="btn sm" onClick={() => runTaskAction(selectedTask.id, 'renew', 'Возобновлена')}>Возобновить</button>}
             {Array.isArray(selectedTask.ufCrmTask) && selectedTask.ufCrmTask.some((b: string) => b.startsWith('D_')) && (
               <button className="btn sm primary" onClick={openProductsForSubtasks}>Подзадачи из товаров</button>
+            )}
+            {isMaterialsStage && gorbatovStage && String(gorbatovStage.ID) !== String(selectedTask.stageId) && (
+              <button className="btn sm primary" onClick={() => moveTaskStage(selectedTask.id, gorbatovStage.ID, gorbatovStage.TITLE)}>
+                → {gorbatovStage.TITLE}
+              </button>
             )}
             <button className="btn sm" onClick={() => {
               const pTitle = parentTask?.title || selectedTask.title || '';
@@ -1639,8 +1647,11 @@ export default function App() {
 
   const renderTaskCard = (t: any, inProject = false, extra?: React.ReactNode) => {
     const pName = inProject ? '' : projectNamesById[String(t.groupId)];
-    const st = (inProject ? projectStages : (stagesCache[String(t.groupId)] || []))
-      .find(s => String(s.ID) === String(t.stageId));
+    const stList = inProject ? projectStages : (stagesCache[String(t.groupId)] || []);
+    const st = stList.find(s => String(s.ID) === String(t.stageId));
+    const stLow = String(st?.TITLE || '').trim().toLowerCase();
+    const isMatSt = stLow === 'заказ материалов' || (stLow.includes('заказ') && stLow.includes('материал'));
+    const gorbSt = stList.find(s => /горбатов|гобатов/i.test(String(s.TITLE || '')));
     const dl = deadlineCountdown(t.deadline);
     return (
       <div
@@ -1663,6 +1674,14 @@ export default function App() {
         <div className="row between wrap">
           {pName ? <span className="muted"><Folder size={12} style={{ verticalAlign: -2 }} /> {pName}</span> : <span />}
           <div className="row">
+            {isMatSt && gorbSt && String(gorbSt.ID) !== String(t.stageId) && (
+              <button
+                className="btn sm primary"
+                onClick={e => { e.stopPropagation(); moveTaskStage(t.id, gorbSt.ID, gorbSt.TITLE); }}
+              >
+                → {gorbSt.TITLE}
+              </button>
+            )}
             {t.deadline && <span className="muted">{fmtDate(t.deadline)}</span>}
             {dl && String(t.status) !== '5' && <span className={`pill ${dl.tone}`}>{dl.text}</span>}
           </div>
@@ -2053,10 +2072,36 @@ export default function App() {
                   return prodScope === 'stock' ? isSt : !isSt;
                 }).map(t => {
                   const st = projectStages.find(s => String(s.ID) === String(t.stageId));
+                  const stLow = String(st?.TITLE || '').trim().toLowerCase();
+                  const isMatSt = stLow === 'заказ материалов' || (stLow.includes('заказ') && stLow.includes('материал'));
+                  const gorbSt = projectStages.find(s => /горбатов|гобатов/i.test(String(s.TITLE || '')));
                   const dl = deadlineCountdown(t.deadline);
                   const t1c = projectStages.find(s => /отчет|отчёт|1с|1c/i.test(String(s.TITLE || '')));
                   const tDone = projectStages.find(s => /сделан/i.test(String(s.TITLE || '')));
-                  const isStTask = `${t.title || ''} ${knownTasksById[String(t.parentId)]?.title || ''}`.toLowerCase().includes('склад');
+                  const parentTask = knownTasksById[String(t.parentId)];
+                  const pTitle = String(parentTask?.title || '');
+                  const isStTask = `${t.title || ''} ${pTitle}`.toLowerCase().includes('склад');
+                  const linkedPurchases = (() => {
+                    const cleanOrder = stripAssemblyPrefix(pTitle).toLowerCase();
+                    const inv6 = extractInvoice6(cleanOrder);
+                    const frDigits = cleanOrder.match(/(?:^|[^а-яa-z0-9])фр[-\s]?(\d{2,6})(?!\d)/i)?.[1] || null;
+                    const trailingDealId = cleanOrder.match(/(?<!\d)(\d{4,6})\s*$/)?.[1] || null;
+                    const pBinds: string[] = Array.isArray(parentTask?.ufCrmTask) ? parentTask.ufCrmTask : [];
+                    const dealIds = new Set<string>(pBinds.filter(b => b.startsWith('D_')).map(b => b.slice(2)));
+                    if (trailingDealId) dealIds.add(trailingDealId);
+                    if (cleanOrder.length < 3 && !inv6 && !frDigits && dealIds.size === 0) return [];
+                    const frRe = frDigits ? new RegExp(`(?:^|[^а-яa-z0-9])фр[-\\s]?${frDigits.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\d)`, 'i') : null;
+                    return tasks.filter(pt => {
+                      const tl = String(pt.title || '').toLowerCase();
+                      if (!tl.includes('закупк')) return false;
+                      const ptBinds: string[] = Array.isArray(pt.ufCrmTask) ? pt.ufCrmTask : [];
+                      const boundSame = Array.from(dealIds).some(id => ptBinds.includes(`D_${id}`));
+                      const matchesDealId = Array.from(dealIds).some(id => new RegExp(`(?<!\\d)${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\d)`).test(tl));
+                      return boundSame || (cleanOrder.length >= 4 && tl.includes(cleanOrder)) || (Boolean(inv6) && tl.includes(inv6!)) || Boolean(frRe?.test(tl)) || matchesDealId;
+                    });
+                  })();
+                  const donePurchases = linkedPurchases.filter(pt => String(pt.status) === '5').length;
+                  const allBought = linkedPurchases.length > 0 && donePurchases === linkedPurchases.length;
                   return (
                     <div key={t.id} className={`card clickable col ${selectedTask?.id === t.id ? 'selected' : ''}`} onClick={() => openTask(t)}>
                       <div className="row between">
@@ -2067,21 +2112,41 @@ export default function App() {
                         <span className="muted">#{t.id}</span>
                       </div>
                       <strong style={{ fontSize: 14 }}>{t.title}</strong>
+                      {linkedPurchases.length > 0 && (
+                        <div className="col" style={{ gap: 3 }}>
+                          <span className={`pill ${allBought ? 'green' : 'amber'}`} style={{ alignSelf: 'flex-start' }}>
+                            {allBought ? `Закупка: ${donePurchases}/${linkedPurchases.length} (вып.)` : `Закупка: ${linkedPurchases.length} (вып. ${donePurchases})`}
+                          </span>
+                          {linkedPurchases.slice(0, 2).map(pt => (
+                            <span key={pt.id} className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {String(pt.status) === '5' ? '✓' : '•'} {pt.title}
+                            </span>
+                          ))}
+                          {linkedPurchases.length > 2 && <span className="muted" style={{ fontSize: 11.5 }}>и ещё {linkedPurchases.length - 2}...</span>}
+                        </div>
+                      )}
                       <div className="row between wrap">
                         <div className="row">
                           {t.deadline && <span className="muted">Срок: {fmtDate(t.deadline)}</span>}
                           {dl && <span className={`pill ${dl.tone}`}>{dl.text}</span>}
                         </div>
-                        {prodMode !== 'coordinator' && t1c && (
-                          <button className="btn sm primary" onClick={e => { e.stopPropagation(); moveTaskStage(t.id, t1c.ID, t1c.TITLE); }}>В 1С</button>
-                        )}
-                        {prodMode === 'coordinator' && (
-                          <button className="btn sm success" onClick={e => {
-                            e.stopPropagation();
-                            if (tDone) moveTaskStage(t.id, tDone.ID, tDone.TITLE);
-                            runTaskAction(t.id, 'complete', 'Завершено');
-                          }}>→ Сделаны</button>
-                        )}
+                        <div className="row">
+                          {isMatSt && gorbSt && String(gorbSt.ID) !== String(t.stageId) && (
+                            <button className="btn sm primary" onClick={e => { e.stopPropagation(); moveTaskStage(t.id, gorbSt.ID, gorbSt.TITLE); }}>
+                              → {gorbSt.TITLE}
+                            </button>
+                          )}
+                          {prodMode !== 'coordinator' && t1c && (
+                            <button className="btn sm primary" onClick={e => { e.stopPropagation(); moveTaskStage(t.id, t1c.ID, t1c.TITLE); }}>В 1С</button>
+                          )}
+                          {prodMode === 'coordinator' && (
+                            <button className="btn sm success" onClick={e => {
+                              e.stopPropagation();
+                              if (tDone) moveTaskStage(t.id, tDone.ID, tDone.TITLE);
+                              runTaskAction(t.id, 'complete', 'Завершено');
+                            }}>→ Сделаны</button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   );
