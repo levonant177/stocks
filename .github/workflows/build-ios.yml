@@ -1,0 +1,123 @@
+name: Build iOS IPA (Unsigned)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/build-ios.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Sync shared React UI from windows/src
+        run: |
+          cp ../windows/src/App.tsx src/App.tsx
+          cp ../windows/src/helpers.ts src/helpers.ts
+          cp ../windows/src/styles.css src/styles.css
+          sed -i '' "s/localStorage.getItem('b24_layout') as LayoutId) || 'side_rail'/localStorage.getItem('b24_layout') as LayoutId) || 'classic_dock'/g" src/App.tsx || true
+
+      - name: Install dependencies and build web UI
+        run: |
+          npm install
+          npm run build
+
+      - name: Add iOS platform and inject native BitrixNative plugin
+        run: |
+          npx cap add ios
+          mkdir -p ios/App/App/Plugins
+          cp native/BitrixNativePlugin.swift ios/App/App/Plugins/
+          cp native/BitrixNativePlugin.m ios/App/App/Plugins/
+
+          # Add camera & photo library descriptions to Info.plist
+          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string Фотофиксация ОТК и отгрузок" ios/App/App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSCameraUsageDescription Фотофиксация ОТК и отгрузок" ios/App/App/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string Выбор фотографий для ОТК и отгрузок" ios/App/App/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryUsageDescription Выбор фотографий для ОТК и отгрузок" ios/App/App/Info.plist
+
+          # Register Swift & Obj-C plugin files in Xcode project using ruby xcodeproj gem
+          ruby -e '
+            require "xcodeproj"
+            proj = Xcodeproj::Project.open("ios/App/App.xcodeproj")
+            target = proj.targets.first
+            group = proj.main_group.find_subpath("App", true)
+            pg = group.find_subpath("Plugins", true)
+            pg.set_source_tree("SOURCE_ROOT")
+            ["App/Plugins/BitrixNativePlugin.swift", "App/Plugins/BitrixNativePlugin.m"].each do |path|
+              file_ref = pg.files.find { |f| f.path == File.basename(path) } || pg.new_file(path)
+              target.add_file_references([file_ref]) unless target.source_build_phase.files_references.include?(file_ref)
+            end
+            # Ensure bridging header includes Capacitor
+            bh_path = "ios/App/App/App-Bridging-Header.h"
+            if File.exist?(bh_path)
+              c = File.read(bh_path)
+              File.write(bh_path, c + "\n#import <Capacitor/Capacitor.h>\n") unless c.include?("Capacitor.h")
+            end
+            proj.save
+          ' || (gem install xcodeproj --no-document && ruby -e '
+            require "xcodeproj"
+            proj = Xcodeproj::Project.open("ios/App/App.xcodeproj")
+            target = proj.targets.first
+            group = proj.main_group.find_subpath("App", true)
+            pg = group.find_subpath("Plugins", true)
+            pg.set_source_tree("SOURCE_ROOT")
+            ["App/Plugins/BitrixNativePlugin.swift", "App/Plugins/BitrixNativePlugin.m"].each do |path|
+              file_ref = pg.files.find { |f| f.path == File.basename(path) } || pg.new_file(path)
+              target.add_file_references([file_ref]) unless target.source_build_phase.files_references.include?(file_ref)
+            end
+            proj.save
+          ')
+
+          npx cap sync ios
+
+      - name: Build unsigned iOS .app & package .ipa
+        run: |
+          cd ios/App
+          xcodebuild \
+            -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/App.app Payload/App.app
+          zip -r ../../Bitrix24Workspace-iOS-1.0.0.ipa Payload
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bitrix24Workspace-iOS
+          path: ios/Bitrix24Workspace-iOS-1.0.0.ipa
+
+      - name: Publish to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ios-v1.0.0
+          name: Битрикс24 iOS v1.0.0 (Unsigned IPA)
+          make_latest: false
+          body: |
+            - Неподписанный .ipa для iPhone/iPad (установка через AltStore / SideStore / Sideloadly).
+            - Вход через встроенный WKWebView (без вебхука и без прав администратора Битрикс24).
+            - Все функции рабочего пространства: Задачи (группировка, скрытие завершённых), Проекты, Сборщик / Координатор + Сводка по заказам + Закупки, Кладовщик (фото отгрузок по местам + комментарий CRM), Фото ОТК, CRM (статус производства по позициям и закупки), Отчёты.
+          files: |
+            ios/Bitrix24Workspace-iOS-1.0.0.ipa
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
