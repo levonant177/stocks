@@ -2496,8 +2496,35 @@ export default function App() {
             {selectedDealProducts.length === 0 ? <span className="muted">Товаров нет</span> : (
               <div className="col" style={{ gap: 6 }}>
                 {selectedDealProducts.map((p: any, i: number) => {
-                  const pLow = String(p.PRODUCT_NAME || '').trim().toLowerCase();
-                  const sub = pLow.length >= 3 ? prodSubs.find(s => String(s.title || '').toLowerCase().includes(pLow)) : null;
+                  const pLow = String(p.PRODUCT_NAME || '').trim().toLowerCase().replace(/\s+/g, ' ');
+                  const stop = new Set(['для', 'или', 'без', 'при', 'под', 'над', 'что', 'как', 'это', 'шт', 'компл', 'комплект', 'сборка', 'модель', 'серия', 'тип']);
+                  const tokenize = (s: string) => Array.from(new Set(
+                    s.toLowerCase().replace(/[^a-zа-яё0-9]+/g, ' ').split(' ').filter(t => t.length >= 2 && !stop.has(t))
+                  ));
+                  const pTokens = new Set(tokenize(pLow));
+                  let sub: any = null;
+                  let bestScore = 0;
+                  for (const s of prodSubs) {
+                    const sRaw = String(s.title || '');
+                    const core = (sRaw.includes('|') ? sRaw.split('|').pop()! : sRaw)
+                      .replace(/\s*[-–—]\s*\d+(?:[.,]\d+)?\s*(?:шт|компл|ед|м|уп)\.?\s*$/i, '')
+                      .replace(/\(\s*\d+(?:[.,]\d+)?\s*(?:шт|компл|ед)\.?\s*\)/i, '')
+                      .replace(/\s+/g, ' ').trim().toLowerCase();
+                    let score = 0;
+                    if (core === pLow) score = 100;
+                    else if (core.includes(pLow) || sRaw.toLowerCase().includes(pLow)) score = 90;
+                    else if (core.length >= 4 && pLow.includes(core)) score = 80;
+                    else {
+                      const sToks = tokenize(core);
+                      const matched = sToks.filter(st => pTokens.has(st) || (st.length >= 4 && Array.from(pTokens).some(pt => pt.includes(st) || st.includes(pt)))).length;
+                      const digits = sToks.filter(t => /\d/.test(t));
+                      const allDigits = digits.length > 0 && digits.every(dt => pTokens.has(dt) || Array.from(pTokens).some(pt => pt.includes(dt)));
+                      const ratio = sToks.length ? matched / sToks.length : 0;
+                      if (allDigits && ratio >= 0.45) score = 60 + ratio * 15;
+                      else if (ratio >= 0.6) score = 40 + ratio * 20;
+                    }
+                    if (score > bestScore) { bestScore = score; sub = s; }
+                  }
                   const st = sub ? (stagesCache[String(sub.groupId)] || projectStages).find(x => String(x.ID) === String(sub.stageId)) : null;
                   const isDone = sub && (String(sub.status) === '5' || /сделан|готов|завершен/i.test(String(st?.TITLE || '')));
                   return (
